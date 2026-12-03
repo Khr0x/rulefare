@@ -3,7 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -116,9 +116,47 @@ func TestRequireAPIKeyUniformUnauthorized(t *testing.T) {
 	}
 }
 
+func TestRequireAPIKeyRejectsAmbiguousAuthorization(t *testing.T) {
+	cases := map[string]func(*http.Request){
+		"multiple headers": func(r *http.Request) {
+			r.Header.Add("Authorization", "Bearer "+testToken)
+			r.Header.Add("Authorization", "Bearer "+testToken)
+		},
+		"tab separator": func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer\t"+testToken)
+		},
+		"double space": func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer  "+testToken)
+		},
+		"extra field": func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+testToken+" extra")
+		},
+	}
+	for name, setHeader := range cases {
+		t.Run(name, func(t *testing.T) {
+			called := false
+			auth := authFunc(func(context.Context, string) (tenancy.OrgID, error) {
+				called = true
+				return "org-1", nil
+			})
+			req := httptest.NewRequest("GET", "/v1/organization", nil)
+			setHeader(req)
+			rec, _ := do(t, RequireAPIKey(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Fatal("ambiguous Authorization reached the next handler")
+			})), req)
+			if called {
+				t.Fatal("ambiguous Authorization reached the authenticator")
+			}
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+		})
+	}
+}
+
 func TestRequireAPIKeyInternalError(t *testing.T) {
 	auth := authFunc(func(context.Context, string) (tenancy.OrgID, error) {
-		return "", errors.New("database unavailable")
+		return "", fmt.Errorf("database unavailable for %s", testToken)
 	})
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatal("authentication failure reached the next handler")
@@ -139,6 +177,10 @@ func TestRequireAPIKeyInternalError(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), testToken) {
 		t.Fatal("500 body leaks the token")
+	}
+	raw, _ := json.Marshal(lines)
+	if strings.Contains(string(raw), testToken) {
+		t.Fatalf("logs leak the credential: %s", raw)
 	}
 	entry := accessLog(t, lines)
 	if entry["status"] != 500.0 || entry["level"] != "ERROR" {

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -32,7 +33,7 @@ func RequireAPIKey(auth APIKeyAuthenticator, next http.Handler) http.Handler {
 				writeUnauthorized(w, RequestID(r.Context()))
 				return
 			}
-			Logger(r.Context()).Error("API key authentication failed", "error", err)
+			Logger(r.Context()).Error("API key authentication failed", "error_type", fmt.Sprintf("%T", err))
 			writeInternalError(w, RequestID(r.Context()))
 			return
 		}
@@ -45,9 +46,14 @@ func RequireAPIKey(auth APIKeyAuthenticator, next http.Handler) http.Handler {
 }
 
 func bearerToken(r *http.Request) (string, bool) {
-	fields := strings.Fields(r.Header.Get("Authorization"))
-	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") || fields[1] == "" {
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 {
 		return "", false
 	}
-	return fields[1], true
+	scheme, token, ok := strings.Cut(strings.TrimSpace(values[0]), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" ||
+		strings.ContainsAny(token, " \t\r\n") {
+		return "", false
+	}
+	return token, true
 }
