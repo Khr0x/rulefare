@@ -1,0 +1,162 @@
+package postgres_test
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/Khr0x/rulefare/internal/postgres"
+	"github.com/Khr0x/rulefare/internal/postgres/pgtest"
+	"github.com/Khr0x/rulefare/migrations"
+)
+
+// TestEmbeddedMigrationsApplyFromScratch covers the real schema, not the
+// synthetic files used by the migrator tests. The second run must be a no-op.
+func TestEmbeddedMigrationsApplyFromScratch(t *testing.T) {
+	pool := pgtest.Schema(t)
+	ctx := context.Background()
+
+	applied, err := postgres.Migrate(ctx, pool, migrations.FS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(applied, []int64{1, 2}) {
+		t.Fatalf("first run applied %v, want [1 2]", applied)
+	}
+
+	applied, err = postgres.Migrate(ctx, pool, migrations.FS)
+	if err != nil || len(applied) != 0 {
+		t.Fatalf("second run applied %v, err %v; want nothing", applied, err)
+	}
+	if pending, err := postgres.Pending(ctx, pool, migrations.FS); err != nil || pending != 0 {
+		t.Fatalf("pending = %d, err %v; want 0", pending, err)
+	}
+}
+
+func TestOrganizationAndAPIKeySchema(t *testing.T) {
+	pool := pgtest.Schema(t)
+	ctx := context.Background()
+	if _, err := postgres.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+
+	var orgID string
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO organization (name, currency) VALUES ('Horizonte Demo', 'MXN') RETURNING id::text`,
+	).Scan(&orgID); err != nil {
+		t.Fatalf("insert organization: %v", err)
+	}
+	if orgID == "" {
+		t.Fatal("organization id was not generated")
+	}
+
+	var otherOrgID string
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO organization (name, currency) VALUES ('Ruta Clara Demo', 'USD') RETURNING id::text`,
+	).Scan(&otherOrgID); err != nil {
+		t.Fatalf("insert second organization: %v", err)
+	}
+
+	var keyID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO api_key (organization_id, prefix, secret_hash)
+		VALUES ($1::uuid, 'a1b2c3d4', decode(repeat('ab', 32), 'hex'))
+		RETURNING id::text`, orgID,
+	).Scan(&keyID); err != nil {
+		t.Fatalf("insert api key: %v", err)
+	}
+
+	var createdAt time.Time
+	var revoked bool
+	if err := pool.QueryRow(ctx,
+		`SELECT created_at, revoked_at IS NOT NULL FROM api_key WHERE organization_id = $1::uuid AND id = $2::uuid`,
+		orgID, keyID,
+	).Scan(&createdAt, &revoked); err != nil {
+		t.Fatalf("read api key defaults: %v", err)
+	}
+	if createdAt.IsZero() || revoked {
+		t.Fatalf("created_at = %v, revoked = %v; want a creation timestamp and no revocation", createdAt, revoked)
+	}
+
+	rejected := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{
+			name: "blank organization name",
+			sql:  `INSERT INTO organization (name, currency) VALUES ('   ', 'MXN')`,
+		},
+		{
+			name: "lowercase currency",
+			sql:  `INSERT INTO organization (name, currency) VALUES ('Agencia', 'mxn')`,
+		},
+		{
+			name: "currency with wrong length",
+			sql:  `INSERT INTO organization (name, currency) VALUES ('Agencia', 'MX')`,
+		},
+		{
+			name: "unknown organization",
+			sql: `INSERT INTO api_key (organization_id, prefix, secret_hash)
+			      VALUES (gen_random_uuid(), 'deadbeef', decode(repeat('ab', 32), 'hex'))`,
+		},
+		{
+			name: "uppercase prefix",
+			sql:  `INSERT INTO api_key (organization_id, prefix, secret_hash) VALUES ($1::uuid, 'A1B2C3D4', decode(repeat('ab', 32), 'hex'))`,
+			args: []any{orgID},
+		},
+		{
+			name: "prefix with wrong length",
+			sql:  `INSERT INTO api_key (organization_id, prefix, secret_hash) VALUES ($1::uuid, 'short', decode(repeat('ab', 32), 'hex'))`,
+			args: []any{orgID},
+		},
+		{
+			name: "secret hash with wrong length",
+			sql:  `INSERT INTO api_key (organization_id, prefix, secret_hash) VALUES ($1::uuid, 'deadbeef', decode('ab', 'hex'))`,
+			args: []any{orgID},
+		},
+		{
+			name: "prefix reused across organizations",
+			sql:  `INSERT INTO api_key (organization_id, prefix, secret_hash) VALUES ($1::uuid, 'a1b2c3d4', decode(repeat('ab', 32), 'hex'))`,
+			args: []any{otherOrgID},
+		},
+		{
+			name: "revoked before creation",
+			sql: `INSERT INTO api_key (organization_id, prefix, secret_hash, created_at, revoked_at)
+			      VALUES ($1::uuid, 'deadbeef', decode(repeat('ab', 32), 'hex'),
+			              '2026-01-02T00:00:00Z', '2026-01-01T00:00:00Z')`,
+			args: []any{orgID},
+		},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := pool.Exec(ctx, tc.sql, tc.args...); err == nil {
+				t.Fatal("insert succeeded; want a constraint violation")
+			}
+		})
+	}
+
+	if _, err := pool.Exec(ctx,
+		`UPDATE api_key SET revoked_at = created_at - interval '1 second' WHERE organization_id = $1::uuid AND id = $2::uuid`,
+		orgID, keyID,
+	); err == nil {
+		t.Fatal("revoking before creation succeeded; want a constraint violation")
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE api_key SET revoked_at = now() WHERE organization_id = $1::uuid AND id = $2::uuid`,
+		orgID, keyID,
+	); err != nil {
+		t.Fatalf("revoke api key: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `DELETE FROM organization WHERE id = $1::uuid`, orgID); err != nil {
+		t.Fatalf("delete organization: %v", err)
+	}
+	var remaining int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM api_key WHERE organization_id = $1::uuid`, orgID,
+	).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("api keys after organization delete = %d, err %v; want 0", remaining, err)
+	}
+}
