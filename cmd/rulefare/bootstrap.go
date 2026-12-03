@@ -225,5 +225,5 @@ func openStore(ctx context.Context, getenv func(string) string) (*tenancy.Store,
 	if err != nil {
 		return nil, nil, err
 	}
-	return tenancy.NewStore(pool), pool.Close, nil
+	return tenancy.NewStore(postgres.NewDB(pool)), pool.Close, nil
 }

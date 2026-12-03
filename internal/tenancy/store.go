@@ -8,9 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/Khr0x/rulefare/internal/postgres"
 )
 
 // OrgID identifies one organization. It comes from the authenticated API key
@@ -34,14 +32,14 @@ var (
 	ErrAPIKeyNotFound = errors.New("API key not found")
 )
 
-// Store reads and writes tenancy data through an existing pool.
+// Store reads and writes tenancy data through the PostgreSQL adapter.
 type Store struct {
-	pool *pgxpool.Pool
+	db *postgres.DB
 }
 
-// NewStore wraps pool. The caller owns the pool.
-func NewStore(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+// NewStore wraps db. The caller owns the underlying pool.
+func NewStore(db *postgres.DB) *Store {
+	return &Store{db: db}
 }
 
 // CreateOrganization inserts an organization and returns its ID. Names are
@@ -58,7 +56,7 @@ func (s *Store) CreateOrganization(ctx context.Context, name, currency string) (
 	}
 
 	var id string
-	if err := s.pool.QueryRow(ctx,
+	if err := s.db.QueryRow(ctx,
 		`INSERT INTO organization (name, currency) VALUES ($1, $2) RETURNING id::text`,
 		name, currency,
 	).Scan(&id); err != nil {
@@ -79,21 +77,18 @@ func (s *Store) CreateAPIKey(ctx context.Context, orgID OrgID) (APIKey, string, 
 
 	var key APIKey
 	var storedOrgID string
-	err = s.pool.QueryRow(ctx, `
+	err = s.db.QueryRow(ctx, `
 		INSERT INTO api_key (organization_id, prefix, secret_hash)
-		VALUES ($1, $2, $3)
+		VALUES ($1::uuid, $2, $3)
 		RETURNING id::text, organization_id::text, prefix, created_at`,
 		orgUUID, prefix, hash[:],
 	).Scan(&key.ID, &storedOrgID, &key.Prefix, &key.CreatedAt)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) {
-			switch {
-			case pgErr.Code == "23503":
-				return APIKey{}, "", ErrOrganizationNotFound
-			case pgErr.Code == "23505" && pgErr.ConstraintName == "api_key_prefix_unique":
-				return APIKey{}, "", errors.New("API key prefix collision; retry")
-			}
+		switch {
+		case postgres.IsForeignKeyViolation(err):
+			return APIKey{}, "", ErrOrganizationNotFound
+		case postgres.IsUniqueViolation(err, "api_key_prefix_unique"):
+			return APIKey{}, "", errors.New("API key prefix collision; retry")
 		}
 		return APIKey{}, "", fmt.Errorf("create API key: %w", err)
 	}
@@ -114,15 +109,15 @@ func (s *Store) RevokeAPIKey(ctx context.Context, orgID OrgID, keyID string) err
 		return fmt.Errorf("API key id: %w", err)
 	}
 
-	tag, err := s.pool.Exec(ctx,
+	tag, err := s.db.Exec(ctx,
 		`UPDATE api_key SET revoked_at = COALESCE(revoked_at, now())
-		 WHERE organization_id = $1 AND id = $2`,
+		 WHERE organization_id = $1::uuid AND id = $2::uuid`,
 		orgUUID, keyUUID,
 	)
 	if err != nil {
 		return fmt.Errorf("revoke API key: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
+	if tag == 0 {
 		return ErrAPIKeyNotFound
 	}
 	return nil
@@ -140,17 +135,13 @@ func validCurrencyCode(currency string) bool {
 	return true
 }
 
-func parseUUID(value string) (pgtype.UUID, error) {
+func parseUUID(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
-		return pgtype.UUID{}, ErrInvalidUUID
+		return "", ErrInvalidUUID
 	}
-	raw, err := hex.DecodeString(value[0:8] + value[9:13] + value[14:18] + value[19:23] + value[24:36])
-	if err != nil {
-		return pgtype.UUID{}, ErrInvalidUUID
+	if _, err := hex.DecodeString(value[0:8] + value[9:13] + value[14:18] + value[19:23] + value[24:36]); err != nil {
+		return "", ErrInvalidUUID
 	}
-	var id pgtype.UUID
-	copy(id.Bytes[:], raw)
-	id.Valid = true
-	return id, nil
+	return strings.ToLower(value), nil
 }
