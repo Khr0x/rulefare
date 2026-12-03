@@ -162,7 +162,14 @@ func randomHex(n int) string {
 // writeInternalError answers a request whose handler panicked. F2 T3.1
 // generalizes this into the API's problem+json errors.
 func writeInternalError(w http.ResponseWriter, requestID string) {
-	w.Header().Set("Content-Type", "application/problem+json")
+	// A handler may have prepared headers for a response it never completed
+	// (for example Content-Length before a panic after 103 Early Hints). They
+	// would truncate the problem+json body.
+	header := w.Header()
+	for _, name := range []string{"Content-Length", "Content-Encoding", "Content-Range", "Trailer"} {
+		header.Del(name)
+	}
+	header.Set("Content-Type", "application/problem+json")
 	w.WriteHeader(http.StatusInternalServerError)
 	json.NewEncoder(w).Encode(map[string]any{
 		"type":       "about:blank",

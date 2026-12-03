@@ -305,11 +305,32 @@ func TestRecorderTreatsEarlyHintsAsProvisional(t *testing.T) {
 
 func TestObserveEarlyHintsThenPanic(t *testing.T) {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
 		w.WriteHeader(http.StatusEarlyHints)
 		panic("early")
 	})
-	_, lines := do(t, h, httptest.NewRequest("GET", "/", nil))
-	entry := accessLog(t, lines)
+	var logs bytes.Buffer
+	srv := httptest.NewServer(observe(slog.New(slog.NewJSONHandler(&logs, nil)), h))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), `"code":"INTERNAL_ERROR"`) {
+		t.Fatalf("body = %q; want the complete problem+json response", body)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/problem+json" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	entry := accessLog(t, decodeLogs(t, logs.String()))
 	if entry["status"] != 500.0 || entry["level"] != "ERROR" || entry["failure"] != "panic" {
 		t.Fatalf("access log = %v", entry)
 	}
