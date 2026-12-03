@@ -48,7 +48,7 @@ The rules engine and its CLI are implemented. The platform starts with PostgreSQ
 | Idle CPU and I/O | Median idle CPU usage of 0.0027%. Zero file or network I/O across 4,100 observed evaluations. [Local system measurements](./propuesta/mvp/benchmarks/2026-09-22/system/README.md) |
 | Runtime and payload limits (T3.9) | Implemented and measured. Resource exhaustion stops the entire evaluation and prevents fallback |
 | Technical corpus (T1.6) | An independent finance-focused reviewer checked 32 cases using snapshots and reversed rule order. Acceptance of real-world rates is tracked separately. [Reviewed cases](./engine/testdata/README.md) |
-| F2 platform | In progress. Includes `rulefare serve` with environment configuration and graceful shutdown (T1.1), an engine dependency boundary enforced by tests (T1.2), PostgreSQL with embedded migrations and an advisory lock (T1.3), structured logs, `X-Request-ID`, `traceparent`, and panic recovery (T1.4), `/healthz` and `/readyz` (T1.5), a distroless image and a local stack with `docker compose up --wait` (T1.6), and `organization` and `api_key` migrations (T2.1) |
+| F2 platform | In progress. Includes `rulefare serve` with environment configuration and graceful shutdown (T1.1), an engine dependency boundary enforced by tests (T1.2), PostgreSQL with embedded migrations and an advisory lock (T1.3), structured logs, `X-Request-ID`, `traceparent`, and panic recovery (T1.4), `/healthz` and `/readyz` (T1.5), a distroless image and a local stack with `docker compose up --wait` (T1.6), `organization` and `api_key` migrations (T2.1), and the `orgs` and `apikeys` bootstrap CLI (T2.2) |
 | F1 verification | Build, tests, race detection, fuzzing, benchmarks, CPU and I/O measurements, and `govulncheck` completed. [F1 CI run](https://github.com/Khr0x/rulefare/actions/runs/35778045359), [measurement artifacts](https://github.com/Khr0x/rulefare/actions/runs/35778045359#artifacts) |
 
 The engine, documentation, and CI workflow are versioned together. The technical acceptance of F1 is backed by the CI run for merge commit `09ff1e2`. [F1 technical acceptance](./propuesta/mvp/verificacion/2026-09-22/README.md#cierre-técnico-de-f1)
@@ -100,8 +100,8 @@ CI for merge commit `09ff1e2` ran the benchmarks and saved artifacts by commit S
 ## Repository layout
 
 ```text
-cmd/rulefare/ CLI with rules, serve, and healthcheck subcommands
-internal/     F2 platform configuration (platform), HTTP server (httpapi), and PostgreSQL (postgres)
+cmd/rulefare/ CLI with rules, serve, healthcheck, orgs, and apikeys subcommands
+internal/     F2 platform: configuration (platform), HTTP server (httpapi), PostgreSQL (postgres), and tenancy (tenancy)
 migrations/   Versioned SQL schema embedded in the binary
 scripts/      Local and container benchmark runner
 engine/       Domain-agnostic rules engine in Go and CEL, with no I/O
@@ -167,6 +167,29 @@ To run the app directly against that database, use the binary built in the quick
 ```sh
 RULEFARE_DATABASE_URL='postgres://rulefare:rulefare@127.0.0.1:55432/rulefare?sslmode=disable' \
   ./bin/rulefare serve
+```
+
+### Bootstrap organizations and API keys
+
+`orgs create` and `apikeys create|revoke` write directly to PostgreSQL. They read `RULEFARE_DATABASE_URL` and expect the schema to be migrated; `serve` applies pending migrations at startup. The commands keep HTTP and admin concerns out of the server process.
+
+`apikeys create` prints the full key exactly once. Only its 8-character public prefix and the SHA-256 hash of the secret are stored, so a lost key must be replaced. `apikeys revoke` is scoped by organization and is idempotent.
+
+```sh
+docker compose up --build --wait
+docker compose exec app rulefare orgs create --name "Horizonte Demo" --currency MXN
+# organization_id: <org_id>
+docker compose exec app rulefare apikeys create --org <org_id>
+# api_key_id: <key_id>
+# api_key: rf_...
+docker compose exec app rulefare apikeys revoke --org <org_id> --id <key_id>
+```
+
+When running the binary directly, set `RULEFARE_DATABASE_URL`:
+
+```sh
+RULEFARE_DATABASE_URL='postgres://rulefare:rulefare@127.0.0.1:55432/rulefare?sslmode=disable' \
+  ./bin/rulefare orgs create --name "Horizonte Demo" --currency MXN
 ```
 
 Integration tests use `RULEFARE_TEST_DATABASE_URL` in `postgres://` format and create an isolated schema per test. With the variable unset, local runs skip the integration tests and CI fails.
