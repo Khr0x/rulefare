@@ -394,14 +394,50 @@ func TestObserveRecoversInvalidWriteHeader(t *testing.T) {
 	}
 }
 
-func TestObserveRepanicsAbortHandler(t *testing.T) {
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
-	defer func() {
-		if recover() != http.ErrAbortHandler {
-			t.Fatal("http.ErrAbortHandler must propagate to net/http")
-		}
+func TestObserveLogsAbortHandler(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		panic(http.ErrAbortHandler)
+	})
+	var logs bytes.Buffer
+	rec := httptest.NewRecorder()
+	func() {
+		defer func() {
+			if got := recover(); got != http.ErrAbortHandler {
+				t.Fatalf("recovered %v, want http.ErrAbortHandler", got)
+			}
+		}()
+		observe(slog.New(slog.NewJSONHandler(&logs, nil)), h).
+			ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+		t.Fatal("http.ErrAbortHandler must propagate to net/http")
 	}()
-	observe(slog.New(slog.DiscardHandler), h).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	lines := decodeLogs(t, logs.String())
+	entry := accessLog(t, lines)
+	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
+		entry["failure"] != "abort" || entry["aborted"] != true {
+		t.Fatalf("access log = %v", entry)
+	}
+	for _, line := range lines {
+		if line["msg"] == "panic" {
+			t.Fatalf("abort signal must not be logged as a panic: %v", line)
+		}
+	}
+}
+
+func TestWriteInternalErrorClearsTrailers(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rec.Header().Set(http.TrailerPrefix+"X-Leak", "value")
+	rec.Header().Set("Content-Length", "1")
+	writeInternalError(rec, "req-1")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if got := rec.Header().Get(http.TrailerPrefix + "X-Leak"); got != "" {
+		t.Fatalf("trailer prefix header survived: %q", got)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length survived: %q", got)
+	}
 }
 
 func TestObserveImplicitStatus(t *testing.T) {

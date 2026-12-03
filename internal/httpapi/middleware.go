@@ -84,13 +84,16 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 		w.Header().Set(headerRequestID, info.requestID)
 
 		rec := &recorder{ResponseWriter: w}
-		var panicked, aborted bool
+		var panicked, aborted, abortSignal bool
 		defer func() {
 			v := recover()
-			if v == http.ErrAbortHandler {
-				panic(v) // net/http's signal to abort silently.
-			}
-			if v != nil {
+			abortSignal = v == http.ErrAbortHandler
+			if abortSignal {
+				// net/http's deliberate signal to abort silently. Keep the
+				// connection abort, but still record the failed request.
+				panicked = true
+				aborted = true
+			} else if v != nil {
 				panicked = true
 				aborted = rec.wroteHeader
 				info.logger.Error("panic",
@@ -102,7 +105,7 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 					writeInternalError(rec, info.requestID)
 				}
 			}
-			if !rec.wroteHeader {
+			if !rec.wroteHeader && !abortSignal {
 				rec.status = http.StatusOK // net/http's implicit status.
 			}
 			level := slog.LevelInfo
@@ -124,13 +127,17 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 				"duration_ms", float64(time.Since(start).Microseconds()) / 1000,
 			}
 			if panicked {
-				attrs = append(attrs, "failure", "panic")
+				failure := "panic"
+				if abortSignal {
+					failure = "abort"
+				}
+				attrs = append(attrs, "failure", failure)
 				if aborted {
 					attrs = append(attrs, "aborted", true)
 				}
 			}
 			info.logger.Log(r.Context(), level, "request", attrs...)
-			if aborted {
+			if abortSignal || aborted {
 				// Headers are already on the wire, so a 500 cannot replace
 				// them. Abort the connection instead of letting the client
 				// accept a truncated 200 as a complete response.
@@ -168,6 +175,11 @@ func writeInternalError(w http.ResponseWriter, requestID string) {
 	header := w.Header()
 	for _, name := range []string{"Content-Length", "Content-Encoding", "Content-Range", "Trailer"} {
 		header.Del(name)
+	}
+	for name := range header {
+		if strings.HasPrefix(name, http.TrailerPrefix) {
+			header.Del(name)
+		}
 	}
 	header.Set("Content-Type", "application/problem+json")
 	w.WriteHeader(http.StatusInternalServerError)
