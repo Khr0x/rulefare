@@ -50,10 +50,14 @@ func bearerToken(r *http.Request) (string, bool) {
 	if len(values) != 1 {
 		return "", false
 	}
-	scheme, token, ok := strings.Cut(strings.TrimSpace(values[0]), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" ||
-		strings.ContainsAny(token, " \t\r\n") {
+	scheme, token, ok := strings.Cut(strings.Trim(values[0], " \t"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
 		return "", false
+	}
+	for _, r := range token {
+		if r < '!' || r > '~' {
+			return "", false
+		}
 	}
 	return token, true
 }

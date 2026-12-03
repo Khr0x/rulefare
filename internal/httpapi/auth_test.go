@@ -131,6 +131,9 @@ func TestRequireAPIKeyRejectsAmbiguousAuthorization(t *testing.T) {
 		"extra field": func(r *http.Request) {
 			r.Header.Set("Authorization", "Bearer "+testToken+" extra")
 		},
+		"unicode space": func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+testToken+"\u00a0")
+		},
 	}
 	for name, setHeader := range cases {
 		t.Run(name, func(t *testing.T) {
