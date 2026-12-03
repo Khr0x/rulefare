@@ -126,7 +126,7 @@ The `engine` package guide covers compilation and evaluation, schemas and rules,
 
 The CLI writes a result to stdout only once it reaches `Evaluate`. Exit code `0` means success, including `NO_MATCH`. Code `1` means a file, JSON, compilation, evaluation, or write error. Code `2` means incorrect usage or a malformed `--at` value. `--help` and `-h` work at the root and for subcommands.
 
-Each file can contain up to **8 MiB**, including whitespace, and must contain a single non-null JSON object. The decoder uses `DisallowUnknownFields` for struct fields and `UseNumber` to preserve integers. The engine validates context variables against the schema. The CLI rejects duplicate object keys at any depth before decoding, so a repeated field cannot silently override a value. It also rejects extra JSON documents and trailing text. Decoding errors omit values from the file.
+Each file can contain up to **8 MiB**, including whitespace, and must contain a single non-null JSON object. The decoder uses `DisallowUnknownFields` for struct fields and `UseNumber` to preserve integers. The engine validates context variables against the schema. The CLI rejects duplicate object keys at any depth, including case variants that would land on the same struct field, so a repeated field cannot silently override a value. Map keys such as context variables remain case-sensitive. The CLI also rejects extra JSON documents and trailing text. Decoding errors omit values from the file.
 
 The `rules` commands run without external services or infrastructure setup and ignore `RULEFARE_*` environment variables.
 

@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"reflect"
+	"strings"
 	"syscall"
 	"time"
 
@@ -176,7 +178,7 @@ func readJSON(path string, target any) error {
 	if len(data) == 0 || data[0] != '{' {
 		return fmt.Errorf("%q must contain a JSON object", path)
 	}
-	if err := rejectDuplicateKeys(data); err != nil {
+	if err := rejectDuplicateKeys(data, target); err != nil {
 		return fmt.Errorf("%q: %w", path, err)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -193,12 +195,15 @@ func readJSON(path string, target any) error {
 }
 
 // rejectDuplicateKeys walks the token stream because encoding/json silently
-// keeps the last value for repeated object keys, including nested ones. A
-// typo such as two "rate" fields must fail instead of changing an outcome.
-func rejectDuplicateKeys(data []byte) error {
+// keeps the last value for repeated object keys. It also rejects two keys that
+// match the same struct field ignoring case, which encoding/json would merge
+// into one value. Map keys (scope and context) stay case-sensitive: only
+// exact duplicates are rejected there.
+func rejectDuplicateKeys(data []byte, target any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	if err := scanJSONValue(decoder); err != nil {
+	typ := derefType(reflect.TypeOf(target))
+	if err := scanJSONValue(decoder, typ); err != nil {
 		return err
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
@@ -210,7 +215,13 @@ func rejectDuplicateKeys(data []byte) error {
 	return nil
 }
 
-func scanJSONValue(decoder *json.Decoder) error {
+type jsonField struct {
+	name string
+	typ  reflect.Type
+}
+
+func scanJSONValue(decoder *json.Decoder, typ reflect.Type) error {
+	typ = derefType(typ)
 	token, err := decoder.Token()
 	if err != nil {
 		return err
@@ -221,7 +232,9 @@ func scanJSONValue(decoder *json.Decoder) error {
 	}
 	switch delim {
 	case '{':
+		fields := jsonStructFields(typ)
 		seen := map[string]struct{}{}
+		matched := map[string]struct{}{}
 		for decoder.More() {
 			keyToken, err := decoder.Token()
 			if err != nil {
@@ -235,15 +248,31 @@ func scanJSONValue(decoder *json.Decoder) error {
 				return fmt.Errorf("duplicate object key %q", key)
 			}
 			seen[key] = struct{}{}
-			if err := scanJSONValue(decoder); err != nil {
+
+			childType := jsonChildType(typ)
+			if field, ok := findJSONField(fields, key); ok {
+				if _, duplicate := matched[field.name]; duplicate {
+					return fmt.Errorf("duplicate object key %q", key)
+				}
+				matched[field.name] = struct{}{}
+				childType = field.typ
+			}
+			if err := scanJSONValue(decoder, childType); err != nil {
 				return err
 			}
 		}
 		_, err := decoder.Token() // closing '}'
 		return err
 	case '[':
+		var childType reflect.Type
+		if typ != nil {
+			switch typ.Kind() {
+			case reflect.Slice, reflect.Array:
+				childType = typ.Elem()
+			}
+		}
 		for decoder.More() {
-			if err := scanJSONValue(decoder); err != nil {
+			if err := scanJSONValue(decoder, childType); err != nil {
 				return err
 			}
 		}
@@ -252,6 +281,63 @@ func scanJSONValue(decoder *json.Decoder) error {
 	default:
 		return fmt.Errorf("unexpected JSON delimiter %q", delim)
 	}
+}
+
+// jsonStructFields returns the JSON names and types encoding/json will match
+// for a struct. Unexported fields and "-" tags are omitted.
+func jsonStructFields(typ reflect.Type) []jsonField {
+	typ = derefType(typ)
+	if typ == nil || typ.Kind() != reflect.Struct {
+		return nil
+	}
+	fields := make([]jsonField, 0, typ.NumField())
+	for i := 0; i < typ.NumField(); i++ {
+		field := typ.Field(i)
+		if field.PkgPath != "" {
+			continue
+		}
+		name := field.Name
+		if tag := field.Tag.Get("json"); tag != "" {
+			tagName, _, _ := strings.Cut(tag, ",")
+			if tagName == "-" {
+				continue
+			}
+			if tagName != "" {
+				name = tagName
+			}
+		}
+		fields = append(fields, jsonField{name: name, typ: field.Type})
+	}
+	return fields
+}
+
+func findJSONField(fields []jsonField, key string) (jsonField, bool) {
+	for _, field := range fields {
+		if field.name == key {
+			return field, true
+		}
+	}
+	for _, field := range fields {
+		if strings.EqualFold(field.name, key) {
+			return field, true
+		}
+	}
+	return jsonField{}, false
+}
+
+func jsonChildType(typ reflect.Type) reflect.Type {
+	typ = derefType(typ)
+	if typ != nil && typ.Kind() == reflect.Map {
+		return typ.Elem()
+	}
+	return nil
+}
+
+func derefType(typ reflect.Type) reflect.Type {
+	for typ != nil && typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	return typ
 }
 
 func writeJSON(out io.Writer, value any) error {

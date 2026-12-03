@@ -178,6 +178,7 @@ func TestJSONBoundary(t *testing.T) {
 		`{"version": 1}`, `{"variables": {"country": []}}`,
 		`{"version": 1, "version": 2}`,
 		`{"rules": [{"outcome": {"kind": "fixed", "fixed": {"amount": "1", "currency": "USD", "rate": "0.1", "rate": "0.2"}}}]}`,
+		`{"rules": [{"outcome": {"kind": "percentage", "percentage": {"rate": "0.1", "Rate": "0.2"}}}]}`,
 		strings.Repeat(" ", maxJSONBytes) + "{}",
 	} {
 		code, stdout, stderr := invoke("rules", "validate", "--schema", saveFile(t, content), "--ruleset", fixture("ruleset.json"))
@@ -200,6 +201,24 @@ func TestJSONBoundary(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing.json")
 	if code, stdout, stderr := invoke("rules", "validate", "--schema", missing, "--ruleset", fixture("ruleset.json")); code != 1 || stdout != "" || stderr == "" {
 		t.Fatalf("missing file: %d, %s, %s", code, stdout, stderr)
+	}
+}
+
+func TestJSONRejectsCaseVariantFields(t *testing.T) {
+	content := `{"rules": [{"outcome": {"kind": "percentage", "percentage": {"rate": "0.1", "Rate": "0.2"}}}]}`
+	code, stdout, stderr := invoke("rules", "validate", "--schema", fixture("schema.json"), "--ruleset", saveFile(t, content))
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "duplicate object key") {
+		t.Fatalf("case-variant field accepted: %d, %s, %s", code, stdout, stderr)
+	}
+}
+
+func TestJSONAllowsDistinctMapKeys(t *testing.T) {
+	var target map[string]any
+	if err := rejectDuplicateKeys([]byte(`{"A": 1, "a": 2}`), &target); err != nil {
+		t.Fatalf("distinct map keys rejected: %v", err)
+	}
+	if err := rejectDuplicateKeys([]byte(`{"A": 1, "A": 2}`), &target); err == nil {
+		t.Fatal("exact duplicate map key accepted")
 	}
 }
 
