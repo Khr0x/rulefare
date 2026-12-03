@@ -1,0 +1,49 @@
+# Local development stack. Not a production deployment file.
+name: rulefare
+
+services:
+  postgres:
+    # Same digest as the CI PostgreSQL service (postgres 18.6).
+    image: postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rulefare}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rulefare}
+      POSTGRES_DB: ${POSTGRES_DB:-rulefare}
+    ports:
+      - "127.0.0.1:55432:5432" # Loopback only; matches the test URL in README.
+    volumes:
+      # PostgreSQL 18 keeps PGDATA under /var/lib/postgresql/18/docker, and the
+      # image declares /var/lib/postgresql as its volume.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  app:
+    build:
+      context: .
+    image: rulefare:local
+    environment:
+      RULEFARE_HTTP_ADDR: ":8080"
+      RULEFARE_DATABASE_URL: "postgres://${POSTGRES_USER:-rulefare}:${POSTGRES_PASSWORD:-rulefare}@postgres:5432/${POSTGRES_DB:-rulefare}?sslmode=disable"
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/rulefare", "healthcheck", "--url", "http://127.0.0.1:8080/readyz", "--timeout", "4s"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
+
+volumes:
+  postgres-data:
