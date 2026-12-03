@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 output=${1:-bin/system}
+mode=${2:-full}
+case "$mode" in
+  full|--io-only|--idle-only) ;;
+  *) printf 'Usage: bash scripts/measure-system.sh [output-directory] [--io-only|--idle-only]\n' >&2; exit 2 ;;
+esac
 mkdir -p "$output/image"
 output=$(cd "$output" && pwd)
 arch=$(docker info --format '{{.Architecture}}')
@@ -11,19 +16,15 @@ case "$arch" in
   *) printf 'Unsupported Docker architecture: %s\n' "$arch" >&2; exit 1 ;;
 esac
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o "$output/image/engine.test" ./engine
-cp -R engine/testdata "$output/image/"
-cat > "$output/image/Dockerfile" <<'DOCKERFILE'
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends strace && rm -rf /var/lib/apt/lists/*
-COPY engine.test /engine.test
-COPY testdata /testdata
-ENTRYPOINT ["/engine.test"]
-DOCKERFILE
 # Only image preparation uses the network. Measured containers cannot use it.
-docker build -t rulefare-system:local "$output/image"
-image_id=$(docker image inspect rulefare-system:local --format '{{.Id}}')
+image=${RULEFARE_STRACE_IMAGE:-rulefare-strace:local}
+if [[ -z ${RULEFARE_STRACE_IMAGE:-} ]]; then
+  docker build -t "$image" -f scripts/strace.Dockerfile scripts
+fi
+image_id=$(docker image inspect "$image" --format '{{.Id}}')
 options=(--rm --network=none --read-only --cpus=1 --memory=512m --memory-swap=512m
-  -e GOMAXPROCS=1 -e GOMEMLIMIT=448MiB -e RULEFARE_SYSTEM=1)
+  -e GOMAXPROCS=1 -e GOMEMLIMIT=448MiB -e RULEFARE_SYSTEM=1
+  -v "$output/image/engine.test:/engine.test:ro" -v "$PWD/engine/testdata:/testdata:ro")
 {
   date -u +%Y-%m-%dT%H:%M:%SZ
   printf 'Commit: %s\nImage: %s\n' "$(git rev-parse HEAD)" "$image_id"
@@ -35,16 +36,29 @@ options=(--rm --network=none --read-only --cpus=1 --memory=512m --memory-swap=51
   docker run "${options[@]}" --entrypoint uname "$image_id" -a
   docker run "${options[@]}" --entrypoint strace "$image_id" -V
   git status --short
-  shasum -a 256 go.mod go.sum engine/*.go engine/testdata/*.json scripts/measure-system.sh scripts/analyze_syscalls.py "$output/image/engine.test"
+  shasum -a 256 go.mod go.sum engine/*.go engine/testdata/*.json scripts/measure-system.sh scripts/strace.Dockerfile scripts/analyze_syscalls.py "$output/image/engine.test"
 } > "$output/environment.txt"
-for repetition in 1 2 3; do
-  docker run "${options[@]}" "$image_id" -test.run '^TestSystemIdle$' -test.v -test.timeout=30s
-done | tee "$output/idle.txt"
-# Trace all threads and file/network/descriptor syscalls, including failed
-# attempts. The writable mount stores only the observer's raw evidence.
-docker run "${options[@]}" --cap-add=SYS_PTRACE \
-  -v "$output:/evidence" --entrypoint strace "$image_id" \
-  -f -qq -s 256 -e trace=%file,%network,%desc -o /evidence/syscalls.txt \
-  /engine.test -test.run '^TestSystemEvaluationIO$' -test.v -test.timeout=2m \
-  2>&1 | tee "$output/evaluation.txt"
-python3 scripts/analyze_syscalls.py "$output"
+if [[ "$mode" != --io-only ]]; then
+  for repetition in 1 2 3; do
+    docker run "${options[@]}" --entrypoint /engine.test "$image_id" \
+      -test.run '^TestSystemIdle$' -test.v -test.timeout=30s
+  done | tee "$output/idle.txt"
+fi
+if [[ "$mode" != --idle-only ]]; then
+  # Keep raw trace writes on the container filesystem, then stream the
+  # completed file back separately from test output.
+  status=0
+  docker run "${options[@]}" --cap-add=SYS_PTRACE --tmpfs /trace \
+    --entrypoint sh "$image_id" -c '
+      status=0
+      strace -f -qq -s 256 -e trace=%file,%network,%desc -o /trace/syscalls.txt \
+        /engine.test -test.run "^TestSystemEvaluationIO$" -test.v -test.timeout=2m >&2 || status=$?
+      cat /trace/syscalls.txt || exit 1
+      exit "$status"
+    ' > "$output/syscalls.txt" 2> "$output/evaluation.txt" || status=$?
+  cat "$output/evaluation.txt"
+  if ((status != 0)); then
+    exit "$status"
+  fi
+  python3 scripts/analyze_syscalls.py "$output"
+fi
