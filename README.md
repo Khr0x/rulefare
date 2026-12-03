@@ -1,10 +1,36 @@
-# rulefare
+# Rulefare
 
-Rules behind every travel transaction.
+**Plataforma en desarrollo para agencias y operadores de viajes.**
 
-> **Estado al 2026-09-22:** F1 (motor de reglas) completada técnicamente: corpus de 32 casos revisado y CI de `main` en verde para `09ff1e2`. La aceptación de tarifas reales pertenece a F0 y a los módulos comerciales. El motor de cálculo, API, persistencia, multi-tenancy, UI, importaciones, ledger y conciliación aún no existen.
+Su primer producto previsto es **Commission Cloud**. Ayudará a los equipos de Finanzas a comparar las comisiones que esperan cobrar con los depósitos de sus proveedores y a explicar las diferencias. [Alcance del MVP](./propuesta/mvp/travel_commission_engine_alcance_v1.md)
+
+Hoy puedes usar el motor de reglas en Go o desde la CLI. Recibe las reglas comerciales, el contexto de una operación y su fecha efectiva. Selecciona la regla aplicable de forma determinista y devuelve una traza que explica la decisión.
+
+## Inicio rápido
+
+Estos comandos se ejecutan desde la raíz del repositorio con Go 1.27.4 o posterior.
+
+```sh
+mkdir -p bin
+go build -o bin/rulefare ./cmd/rulefare
+./bin/rulefare rules validate \
+  --schema engine/testdata/schema.json \
+  --ruleset engine/testdata/ruleset.json
+./bin/rulefare rules evaluate \
+  --schema engine/testdata/schema.json \
+  --ruleset engine/testdata/ruleset.json \
+  --context engine/testdata/context.json \
+  --layer operation \
+  --at 2026-07-01T00:00:00Z
+```
+
+El ejemplo devuelve `MATCH`, selecciona `HOTELBEDS_MX` y muestra la tasa `0.17` junto con la traza. [Referencia de la CLI](#cli)
+
+También puedes levantar el servidor HTTP con PostgreSQL y aplicar las migraciones al arrancar. [Stack local con Docker Compose](#stack-local-con-docker-compose)
 
 ## Estado actual
+
+El motor de reglas y su CLI están implementados. La plataforma ya arranca con PostgreSQL, aplica las migraciones de organizaciones y claves API y expone sondas de salud. El cálculo de importes, la API de negocio, la interfaz y la conciliación siguen en el roadmap. [Roadmap del MVP](./propuesta/mvp/roadmap.md)
 
 | Área | Estado verificable |
 |---|---|
@@ -23,8 +49,7 @@ Rules behind every travel transaction.
 | Límites runtime y payload (T3.9) | Implementados y medidos; agotamiento de recursos bloquea toda la evaluación sin fallback |
 | Corpus técnico (T1.6) | [32 casos revisados](./engine/testdata/README.md) por un agente independiente con enfoque financiero; snapshots y orden invertido; aceptación de tarifas reales separada |
 | F2 · plataforma | 🟡 En curso: `rulefare serve` con config por entorno y apagado ordenado (T1.1); frontera de dependencias como prueba Go (T1.2); PostgreSQL con migraciones embebidas y advisory lock (T1.3); logs de acceso, `X-Request-ID`, `traceparent` y recuperación de pánicos (T1.4); `/healthz` y `/readyz` (T1.5); imagen distroless y stack local con `docker compose up --wait` (T1.6); migraciones `organization` y `api_key` (T2.1). Sin endpoints de negocio ni UI todavía |
-| F3–F10 del MVP | Pendientes |
-| Verificación F1 | Build, suite, carrera, fuzzing, benchmark, CPU/I/O y `govulncheck` pasan en [CI de `main`](https://github.com/Khr0x/rulefare/actions/runs/35778045359); [artefacto de mediciones](https://github.com/Khr0x/rulefare/actions/runs/35778045359#artifacts) |
+| Verificación F1 | Build, pruebas, detección de carreras, fuzzing, benchmarks, CPU/I/O y `govulncheck` completados. [CI del cierre de F1](https://github.com/Khr0x/rulefare/actions/runs/35778045359), [artefacto de mediciones](https://github.com/Khr0x/rulefare/actions/runs/35778045359#artifacts) |
 
 El motor, la documentación y el workflow ya están versionados. El [cierre técnico de F1](./propuesta/mvp/verificacion/2026-09-22/README.md#cierre-técnico-de-f1) se apoya en el CI del commit de merge `09ff1e2`; los cortes anteriores quedan como historial.
 
@@ -41,7 +66,7 @@ go vet ./...
 govulncheck ./...
 ```
 
-Los resultados y bloqueos vigentes se registran en el [plan de F1](./propuesta/mvp/f1_motor_reglas_plan_implementacion.md#estado-verificado-al-2026-09-22).
+Los resultados del cierre técnico del motor están en el [plan de F1](./propuesta/mvp/f1_motor_reglas_plan_implementacion.md#estado-verificado-al-2026-09-22).
 
 ## Fuzzing
 
@@ -83,7 +108,7 @@ engine/       motor neutral en Go + CEL, sin I/O
 propuesta/    alcance, roadmap y arquitectura objetivo
 Dockerfile    imagen multi-etapa: builder Go + distroless
 compose.yaml  stack local app + PostgreSQL con healthchecks
-.github/      CI propuesta
+.github/      CI de GitHub Actions
 ```
 
 ## API Go
@@ -92,20 +117,7 @@ La [guía del paquete `engine`](./engine/README.md) documenta compilación y eva
 
 ## CLI
 
-Compilar desde la raíz del repositorio y ejecutar los ejemplos incluidos:
-
-```sh
-go build -o bin/rulefare ./cmd/rulefare
-./bin/rulefare rules validate \
-  --schema engine/testdata/schema.json --ruleset engine/testdata/ruleset.json
-./bin/rulefare rules validate \
-  --schema engine/testdata/schema.json --ruleset engine/testdata/ruleset.json --json
-./bin/rulefare rules evaluate \
-  --schema engine/testdata/schema.json --ruleset engine/testdata/ruleset.json \
-  --context engine/testdata/context.json --layer operation --at 2026-07-01T00:00:00Z
-```
-
-La evaluación de ejemplo devuelve `MATCH`, ganador `HOTELBEDS_MX` y outcome `percentage` con rate `0.17`, junto con el trace. `--context` recibe un objeto con las variables del schema, sin un envoltorio `context`. La fecha `--at` es obligatoria y acepta RFC3339 con zona horaria y fracciones de segundo.
+`--context` recibe un objeto con las variables del schema, sin un envoltorio `context`. La fecha `--at` es obligatoria y acepta RFC3339 con zona horaria y fracciones de segundo.
 
 | Comando | stdout | stderr |
 |---|---|---|
@@ -198,4 +210,4 @@ Cuando dos documentos discrepen, prevalece este orden:
 
 Los documentos en `propuesta/otras-fases/` describen arquitectura objetivo y opciones futuras; no son compromisos del MVP.
 
-La [verificación técnica de F1 y preparación de CI](./propuesta/mvp/verificacion/2026-09-22/README.md) registra dependencias, pruebas de aceptación y escaneo local sin vulnerabilidades detectadas. CI incluye ahora CPU/I/O y sus artefactos; el run remoto verificado del commit base no cubre los cambios locales actuales.
+La verificación técnica de F1 registra dependencias, pruebas de aceptación y resultados del escaneo de vulnerabilidades. GitHub Actions conserva las ejecuciones y sus artefactos por commit. [Verificación de F1](./propuesta/mvp/verificacion/2026-09-22/README.md), [GitHub Actions](https://github.com/Khr0x/rulefare/actions)
