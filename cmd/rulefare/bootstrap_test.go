@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -208,6 +210,74 @@ func TestBootstrapRevokesKeyWhenOutputFails(t *testing.T) {
 	}
 	if strings.Contains(writeErr.String(), "rf_") || strings.Contains(writeErr.String(), "api_key: ") {
 		t.Fatalf("stderr leaks the secret: %q", writeErr.String())
+	}
+}
+
+func TestBootstrapRevokesKeyOnBrokenPipe(t *testing.T) {
+	ctx := context.Background()
+	url := pgtest.SchemaURL(t)
+	pool, err := postgres.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if _, err := postgres.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	getenv := func(key string) string {
+		if key == "RULEFARE_DATABASE_URL" {
+			return url
+		}
+		return ""
+	}
+	code := bootstrap(ctx, []string{"orgs", "create", "--name", "Broken Pipe", "--currency", "MXN"}, getenv, &stdout, &stderr)
+	if code != 0 || stderr.Len() != 0 {
+		t.Fatalf("orgs create: code %d, stderr %q", code, stderr.String())
+	}
+	orgID := outputField(t, stdout.String(), "organization_id")
+
+	binary := filepath.Join(t.TempDir(), "rulefare")
+	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build rulefare: %v\n%s", err, out)
+	}
+	t.Setenv("RULEFARE_DATABASE_URL", url)
+	cmd := exec.Command(binary, "apikeys", "create", "--org", orgID)
+	var childErr bytes.Buffer
+	cmd.Stderr = &childErr
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Closing the read end makes the child's write hit a broken pipe. The
+	// command must turn that into EPIPE, revoke the key, and report its ID.
+	if err := stdoutPipe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("child exited successfully after its stdout pipe closed")
+	}
+
+	var keyID string
+	var revoked bool
+	if err := pool.QueryRow(ctx,
+		`SELECT id::text, revoked_at IS NOT NULL FROM api_key WHERE organization_id = $1::uuid`,
+		orgID,
+	).Scan(&keyID, &revoked); err != nil {
+		t.Fatal(err)
+	}
+	if !revoked {
+		t.Fatal("broken stdout pipe left the API key active")
+	}
+	if !strings.Contains(childErr.String(), keyID) || !strings.Contains(childErr.String(), "was revoked") {
+		t.Fatalf("stderr does not report the revoked key ID: %q", childErr.String())
+	}
+	if strings.Contains(childErr.String(), "rf_") || strings.Contains(childErr.String(), "api_key: ") {
+		t.Fatalf("stderr leaks the secret: %q", childErr.String())
 	}
 }
 

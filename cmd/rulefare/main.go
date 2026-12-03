@@ -56,6 +56,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return healthcheck(args[1:], stderr)
 	}
 	if len(args) >= 1 && (args[0] == "orgs" || args[0] == "apikeys") {
+		// A closed stdout pipe must return EPIPE from the write, not terminate
+		// the process before the bootstrap command can revoke a key it created.
+		sigpipe := make(chan os.Signal, 1)
+		signal.Notify(sigpipe, syscall.SIGPIPE)
+		defer signal.Stop(sigpipe)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return bootstrap(ctx, args, os.Getenv, stdout, stderr)
