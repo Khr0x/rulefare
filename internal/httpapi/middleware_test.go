@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -24,15 +25,20 @@ func do(t *testing.T, h http.Handler, req *http.Request) (*httptest.ResponseReco
 	var logs bytes.Buffer
 	rec := httptest.NewRecorder()
 	observe(slog.New(slog.NewJSONHandler(&logs, nil)), h).ServeHTTP(rec, req)
+	return rec, decodeLogs(t, logs.String())
+}
+
+func decodeLogs(t *testing.T, raw string) []map[string]any {
+	t.Helper()
 	var lines []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
 		var entry map[string]any
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			t.Fatalf("log line is not JSON: %q", line)
 		}
 		lines = append(lines, entry)
 	}
-	return rec, lines
+	return lines
 }
 
 func accessLog(t *testing.T, lines []map[string]any) map[string]any {
@@ -185,37 +191,253 @@ func TestObserveRecoversPanics(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "boom") {
 		t.Fatal("response leaks the panic value")
 	}
-	if lines[0]["msg"] != "panic" || lines[0]["level"] != "ERROR" || lines[0]["panic"] != "boom" || lines[0]["stack"] == "" {
-		t.Fatalf("panic log = %v", lines[0])
+	panicEntry := lines[0]
+	if panicEntry["msg"] != "panic" || panicEntry["level"] != "ERROR" ||
+		panicEntry["panic_type"] != "string" || panicEntry["stack"] == "" ||
+		panicEntry["response_started"] != false {
+		t.Fatalf("panic log = %v", panicEntry)
+	}
+	if _, ok := panicEntry["panic"]; ok {
+		t.Fatal("panic log must not include the raw panic value")
 	}
 	entry := accessLog(t, lines)
-	if entry["status"] != 500.0 || entry["level"] != "ERROR" {
+	if entry["status"] != 500.0 || entry["level"] != "ERROR" || entry["failure"] != "panic" {
 		t.Fatalf("access log = %v", entry)
 	}
 }
 
-func TestObservePanicAfterHeadersKeepsResponse(t *testing.T) {
+func TestObserveAbortsPanicAfterHeaders(t *testing.T) {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		panic("late")
 	})
-	rec, lines := do(t, h, httptest.NewRequest("GET", "/", nil))
+	var logs bytes.Buffer
+	rec := httptest.NewRecorder()
+	func() {
+		defer func() {
+			if got := recover(); got != http.ErrAbortHandler {
+				t.Fatalf("recovered %v, want http.ErrAbortHandler", got)
+			}
+		}()
+		observe(slog.New(slog.NewJSONHandler(&logs, nil)), h).
+			ServeHTTP(rec, httptest.NewRequest("GET", "/explode", nil))
+		t.Fatal("handler panic did not abort the response")
+	}()
+
 	if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
 		t.Fatalf("response = %d %q; the written status must not be overwritten", rec.Code, rec.Body.String())
 	}
-	if accessLog(t, lines)["status"] != 202.0 {
-		t.Fatal("access log must record the status actually sent")
+	raw := logs.String()
+	if strings.Contains(raw, "late") {
+		t.Fatalf("logs leak the panic value: %s", raw)
+	}
+	lines := decodeLogs(t, raw)
+	panicEntry := lines[0]
+	if panicEntry["msg"] != "panic" || panicEntry["panic_type"] != "string" ||
+		panicEntry["response_started"] != true || panicEntry["stack"] == "" {
+		t.Fatalf("panic log = %v", panicEntry)
+	}
+	entry := accessLog(t, lines)
+	if entry["status"] != 202.0 || entry["level"] != "ERROR" ||
+		entry["failure"] != "panic" || entry["aborted"] != true {
+		t.Fatalf("access log = %v", entry)
 	}
 }
 
-func TestObserveRepanicsAbortHandler(t *testing.T) {
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
-	defer func() {
-		if recover() != http.ErrAbortHandler {
-			t.Fatal("http.ErrAbortHandler must propagate to net/http")
-		}
+func TestObserveAbortsPanicAfterFlush(t *testing.T) {
+	var flushErr error
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flushErr = http.NewResponseController(w).Flush()
+		panic("late flush")
+	})
+	var logs bytes.Buffer
+	rec := httptest.NewRecorder()
+	func() {
+		defer func() {
+			if got := recover(); got != http.ErrAbortHandler {
+				t.Fatalf("recovered %v, want http.ErrAbortHandler", got)
+			}
+		}()
+		observe(slog.New(slog.NewJSONHandler(&logs, nil)), h).
+			ServeHTTP(rec, httptest.NewRequest("GET", "/stream", nil))
+		t.Fatal("handler panic did not abort the flushed response")
 	}()
-	observe(slog.New(slog.DiscardHandler), h).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+
+	if flushErr != nil {
+		t.Fatalf("Flush: %v", flushErr)
+	}
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("response = %d %q; flush starts an empty 200", rec.Code, rec.Body.String())
+	}
+	raw := logs.String()
+	if strings.Contains(raw, "late flush") {
+		t.Fatalf("logs leak the panic value: %s", raw)
+	}
+	lines := decodeLogs(t, raw)
+	panicEntry := lines[0]
+	if panicEntry["msg"] != "panic" || panicEntry["response_started"] != true {
+		t.Fatalf("panic log = %v", panicEntry)
+	}
+	entry := accessLog(t, lines)
+	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
+		entry["failure"] != "panic" || entry["aborted"] != true {
+		t.Fatalf("access log = %v", entry)
+	}
+}
+
+func TestRecorderTreatsEarlyHintsAsProvisional(t *testing.T) {
+	rec := &recorder{ResponseWriter: httptest.NewRecorder()}
+	rec.WriteHeader(http.StatusEarlyHints)
+	if rec.wroteHeader || rec.status != 0 {
+		t.Fatalf("103 marked the final response: status %d, wroteHeader %v", rec.status, rec.wroteHeader)
+	}
+	rec.WriteHeader(http.StatusOK)
+	if !rec.wroteHeader || rec.status != http.StatusOK {
+		t.Fatalf("final status = %d, wroteHeader %v", rec.status, rec.wroteHeader)
+	}
+
+	switching := &recorder{ResponseWriter: httptest.NewRecorder()}
+	switching.WriteHeader(http.StatusSwitchingProtocols)
+	if !switching.wroteHeader || switching.status != http.StatusSwitchingProtocols {
+		t.Fatalf("101 must be final: status %d, wroteHeader %v", switching.status, switching.wroteHeader)
+	}
+}
+
+func TestObserveEarlyHintsThenPanic(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusEarlyHints)
+		panic("early")
+	})
+	var logs bytes.Buffer
+	srv := httptest.NewServer(observe(slog.New(slog.NewJSONHandler(&logs, nil)), h))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), `"code":"INTERNAL_ERROR"`) {
+		t.Fatalf("body = %q; want the complete problem+json response", body)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/problem+json" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	entry := accessLog(t, decodeLogs(t, logs.String()))
+	if entry["status"] != 500.0 || entry["level"] != "ERROR" || entry["failure"] != "panic" {
+		t.Fatalf("access log = %v", entry)
+	}
+	if _, ok := entry["aborted"]; ok {
+		t.Fatal("a provisional 1xx must not abort the final response")
+	}
+}
+
+type failingFlushWriter struct {
+	http.ResponseWriter
+}
+
+func (failingFlushWriter) FlushError() error { return errors.New("flush failed") }
+
+func TestObserveAbortsPanicAfterFailedFlush(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).Flush()
+		panic("late")
+	})
+	var logs bytes.Buffer
+	rec := httptest.NewRecorder()
+	func() {
+		defer func() {
+			if got := recover(); got != http.ErrAbortHandler {
+				t.Fatalf("recovered %v, want http.ErrAbortHandler", got)
+			}
+		}()
+		observe(slog.New(slog.NewJSONHandler(&logs, nil)), h).
+			ServeHTTP(failingFlushWriter{rec}, httptest.NewRequest("GET", "/", nil))
+		t.Fatal("handler panic did not abort after a failed flush")
+	}()
+	entry := accessLog(t, decodeLogs(t, logs.String()))
+	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
+		entry["failure"] != "panic" || entry["aborted"] != true {
+		t.Fatalf("access log = %v", entry)
+	}
+}
+
+func TestObserveRecoversInvalidWriteHeader(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(0) // net/http panics before sending a status.
+	})
+	var logs bytes.Buffer
+	srv := httptest.NewServer(observe(slog.New(slog.NewJSONHandler(&logs, nil)), h))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(body), `"code":"INTERNAL_ERROR"`) {
+		t.Fatalf("response = %d %q; want 500 with problem+json", resp.StatusCode, body)
+	}
+	entry := accessLog(t, decodeLogs(t, logs.String()))
+	if entry["status"] != 500.0 || entry["failure"] != "panic" {
+		t.Fatalf("access log = %v", entry)
+	}
+}
+
+func TestObserveLogsAbortHandler(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		panic(http.ErrAbortHandler)
+	})
+	var logs bytes.Buffer
+	rec := httptest.NewRecorder()
+	func() {
+		defer func() {
+			if got := recover(); got != http.ErrAbortHandler {
+				t.Fatalf("recovered %v, want http.ErrAbortHandler", got)
+			}
+		}()
+		observe(slog.New(slog.NewJSONHandler(&logs, nil)), h).
+			ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+		t.Fatal("http.ErrAbortHandler must propagate to net/http")
+	}()
+	lines := decodeLogs(t, logs.String())
+	entry := accessLog(t, lines)
+	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
+		entry["failure"] != "abort" || entry["aborted"] != true {
+		t.Fatalf("access log = %v", entry)
+	}
+	for _, line := range lines {
+		if line["msg"] == "panic" {
+			t.Fatalf("abort signal must not be logged as a panic: %v", line)
+		}
+	}
+}
+
+func TestWriteInternalErrorClearsTrailers(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rec.Header().Set(http.TrailerPrefix+"X-Leak", "value")
+	rec.Header().Set("Content-Length", "1")
+	writeInternalError(rec, "req-1")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if got := rec.Header().Get(http.TrailerPrefix + "X-Leak"); got != "" {
+		t.Fatalf("trailer prefix header survived: %q", got)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length survived: %q", got)
+	}
 }
 
 func TestObserveImplicitStatus(t *testing.T) {

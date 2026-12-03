@@ -13,11 +13,12 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags='-s -w' -o /out/rulefare ./cmd/rulefare
 
-# Runtime stage: distroless has no shell or curl. Compose probes
+# Runtime stage: distroless has no shell or curl. The binary lives in PATH so
+# `docker compose exec app rulefare ...` works, and Compose probes
 # `rulefare healthcheck`, which exits 0 only when /readyz returns HTTP 200.
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS runtime
-COPY --from=build /out/rulefare /rulefare
+COPY --from=build /out/rulefare /usr/local/bin/rulefare
 EXPOSE 8080
 USER nonroot:nonroot
-ENTRYPOINT ["/rulefare"]
+ENTRYPOINT ["/usr/local/bin/rulefare"]
 CMD ["serve"]

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Khr0x/rulefare/internal/postgres"
 	"github.com/Khr0x/rulefare/internal/postgres/pgtest"
 )
 
@@ -94,6 +95,27 @@ func TestServeStartsAndStopsCleanly(t *testing.T) {
 		if resp.StatusCode != 200 || strings.TrimSpace(string(body)) != want {
 			t.Fatalf("GET %s = %d %s; want 200 %s", path, resp.StatusCode, body, want)
 		}
+	}
+
+	// Readiness must run the same integrity check as startup: an edited
+	// applied migration must turn /readyz into a 503, not "no pending".
+	pool, err := postgres.Open(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 1`); err != nil {
+		pool.Close()
+		t.Fatal(err)
+	}
+	pool.Close()
+	resp, err := http.Get("http://" + addr + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), `"migrations":"fail"`) {
+		t.Fatalf("tampered migration readiness = %d %s; want 503 with migrations fail", resp.StatusCode, body)
 	}
 
 	cancel()

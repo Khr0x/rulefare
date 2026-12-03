@@ -13,17 +13,21 @@ import (
 const module = "github.com/Khr0x/rulefare"
 
 // importRule restricts the direct imports of one package. Standard-library
-// imports are always allowed; anything else must match an allowed prefix.
+// imports are always allowed; anything else must match an allowed prefix or be
+// listed as an allowed module package.
 type importRule struct {
-	pkg     string
-	allowed []string
+	pkg           string
+	allowed       []string
+	allowedModule []string
 }
 
 // rules is the dependency boundary from the F2 plan: the engine stays
-// independent of the platform, and money stays a leaf package.
+// independent of the platform, money stays a leaf package, and tenancy talks
+// to PostgreSQL only through internal/postgres.
 var rules = []importRule{
 	{pkg: module + "/engine", allowed: []string{"github.com/google/cel-go/"}},
 	{pkg: module + "/internal/money"},
+	{pkg: module + "/internal/tenancy", allowedModule: []string{module + "/internal/postgres"}},
 }
 
 type listedPackage struct {
@@ -80,6 +84,25 @@ func TestDependencyBoundariesDetectViolations(t *testing.T) {
 	}
 }
 
+func TestTenancyDependencyBoundary(t *testing.T) {
+	packages := map[string]listedPackage{
+		module + "/internal/tenancy": {
+			ImportPath: module + "/internal/tenancy",
+			Imports: []string{
+				"fmt", module + "/internal/postgres", "github.com/jackc/pgx/v5",
+			},
+		},
+		"fmt":                         {ImportPath: "fmt", Standard: true},
+		module + "/internal/postgres": {ImportPath: module + "/internal/postgres"},
+		"github.com/jackc/pgx/v5":     {ImportPath: "github.com/jackc/pgx/v5"},
+	}
+	got := violations(packages, rules)
+	want := []string{module + "/internal/tenancy imports forbidden package github.com/jackc/pgx/v5"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("violations = %q, want %q", got, want)
+	}
+}
+
 func violations(packages map[string]listedPackage, rules []importRule) []string {
 	var found []string
 	for _, rule := range rules {
@@ -88,7 +111,7 @@ func violations(packages map[string]listedPackage, rules []importRule) []string 
 			continue // Package not written yet; the rule applies once it exists.
 		}
 		for _, dep := range p.Imports {
-			if packages[dep].Standard || allowed(dep, rule.allowed) {
+			if packages[dep].Standard || allowed(dep, rule.allowed) || slices.Contains(rule.allowedModule, dep) {
 				continue
 			}
 			found = append(found, rule.pkg+" imports forbidden package "+dep)
@@ -98,9 +121,6 @@ func violations(packages map[string]listedPackage, rules []importRule) []string 
 }
 
 func allowed(dep string, prefixes []string) bool {
-	if dep == module || strings.HasPrefix(dep, module+"/") {
-		return false // Module packages are never allowed by prefix.
-	}
 	for _, prefix := range prefixes {
 		if strings.HasPrefix(dep, prefix) {
 			return true

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -83,21 +84,34 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 		w.Header().Set(headerRequestID, info.requestID)
 
 		rec := &recorder{ResponseWriter: w}
+		var panicked, aborted, abortSignal bool
 		defer func() {
-			if v := recover(); v != nil {
-				if v == http.ErrAbortHandler {
-					panic(v) // net/http's signal to abort silently.
-				}
-				info.logger.Error("panic", "panic", v, "stack", string(debug.Stack()))
-				if !rec.wroteHeader {
+			v := recover()
+			abortSignal = v == http.ErrAbortHandler
+			if abortSignal {
+				// net/http's deliberate signal to abort silently. Keep the
+				// connection abort, but still record the failed request.
+				panicked = true
+				aborted = true
+			} else if v != nil {
+				panicked = true
+				aborted = rec.wroteHeader
+				info.logger.Error("panic",
+					"panic_type", fmt.Sprintf("%T", v),
+					"stack", string(debug.Stack()),
+					"response_started", aborted,
+				)
+				if !aborted {
 					writeInternalError(rec, info.requestID)
 				}
 			}
-			if !rec.wroteHeader {
+			if !rec.wroteHeader && !abortSignal {
 				rec.status = http.StatusOK // net/http's implicit status.
 			}
 			level := slog.LevelInfo
 			switch {
+			case panicked:
+				level = slog.LevelError
 			case probePaths[r.URL.Path] && rec.status < 400:
 				level = slog.LevelDebug
 			case probePaths[r.URL.Path]:
@@ -105,13 +119,30 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 			case rec.status >= 500:
 				level = slog.LevelError
 			}
-			info.logger.Log(r.Context(), level, "request",
+			attrs := []any{
 				"method", r.Method,
 				"path", r.URL.Path,
 				"status", rec.status,
 				"bytes", rec.bytes,
-				"duration_ms", float64(time.Since(start).Microseconds())/1000,
-			)
+				"duration_ms", float64(time.Since(start).Microseconds()) / 1000,
+			}
+			if panicked {
+				failure := "panic"
+				if abortSignal {
+					failure = "abort"
+				}
+				attrs = append(attrs, "failure", failure)
+				if aborted {
+					attrs = append(attrs, "aborted", true)
+				}
+			}
+			info.logger.Log(r.Context(), level, "request", attrs...)
+			if abortSignal || aborted {
+				// Headers are already on the wire, so a 500 cannot replace
+				// them. Abort the connection instead of letting the client
+				// accept a truncated 200 as a complete response.
+				panic(http.ErrAbortHandler)
+			}
 		}()
 		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), ctxKey{}, info)))
 	})
@@ -138,7 +169,19 @@ func randomHex(n int) string {
 // writeInternalError answers a request whose handler panicked. F2 T3.1
 // generalizes this into the API's problem+json errors.
 func writeInternalError(w http.ResponseWriter, requestID string) {
-	w.Header().Set("Content-Type", "application/problem+json")
+	// A handler may have prepared headers for a response it never completed
+	// (for example Content-Length before a panic after 103 Early Hints). They
+	// would truncate the problem+json body.
+	header := w.Header()
+	for _, name := range []string{"Content-Length", "Content-Encoding", "Content-Range", "Trailer"} {
+		header.Del(name)
+	}
+	for name := range header {
+		if strings.HasPrefix(name, http.TrailerPrefix) {
+			header.Del(name)
+		}
+	}
+	header.Set("Content-Type", "application/problem+json")
 	w.WriteHeader(http.StatusInternalServerError)
 	json.NewEncoder(w).Encode(map[string]any{
 		"type":       "about:blank",
@@ -158,10 +201,18 @@ type recorder struct {
 }
 
 func (r *recorder) WriteHeader(status int) {
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		// 1xx responses other than 101 are provisional: a final status and
+		// body may still follow. Do not mark the response as started.
+		r.ResponseWriter.WriteHeader(status)
+		return
+	}
+	// Delegate first: net/http panics on an invalid status before sending a
+	// header, and the recovery path must still be able to write the 500.
+	r.ResponseWriter.WriteHeader(status)
 	if !r.wroteHeader {
 		r.status, r.wroteHeader = status, true
 	}
-	r.ResponseWriter.WriteHeader(status)
 }
 
 func (r *recorder) Write(b []byte) (int, error) {
@@ -171,6 +222,34 @@ func (r *recorder) Write(b []byte) (int, error) {
 	n, err := r.ResponseWriter.Write(b)
 	r.bytes += n
 	return n, err
+}
+
+// FlushError records the implicit 200 that a flush can send before the first
+// Write. http.ResponseController calls this method when available. The writer
+// may set the 200 and still return a write error, so it is marked before the
+// flush is attempted when the underlying writer supports flushing.
+func (r *recorder) FlushError() error {
+	if !r.wroteHeader && canFlush(r.ResponseWriter) {
+		r.status, r.wroteHeader = http.StatusOK, true
+	}
+	return http.NewResponseController(r.ResponseWriter).Flush()
+}
+
+func (r *recorder) Flush() {
+	_ = r.FlushError()
+}
+
+func canFlush(w http.ResponseWriter) bool {
+	if _, ok := w.(interface{ FlushError() error }); ok {
+		return true
+	}
+	if _, ok := w.(http.Flusher); ok {
+		return true
+	}
+	if unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
+		return canFlush(unwrapper.Unwrap())
+	}
+	return false
 }
 
 // Unwrap lets http.ResponseController reach the underlying writer.
