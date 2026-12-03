@@ -369,6 +369,31 @@ func TestObserveAbortsPanicAfterFailedFlush(t *testing.T) {
 	}
 }
 
+func TestObserveRecoversInvalidWriteHeader(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(0) // net/http panics before sending a status.
+	})
+	var logs bytes.Buffer
+	srv := httptest.NewServer(observe(slog.New(slog.NewJSONHandler(&logs, nil)), h))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(body), `"code":"INTERNAL_ERROR"`) {
+		t.Fatalf("response = %d %q; want 500 with problem+json", resp.StatusCode, body)
+	}
+	entry := accessLog(t, decodeLogs(t, logs.String()))
+	if entry["status"] != 500.0 || entry["failure"] != "panic" {
+		t.Fatalf("access log = %v", entry)
+	}
+}
+
 func TestObserveRepanicsAbortHandler(t *testing.T) {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
 	defer func() {

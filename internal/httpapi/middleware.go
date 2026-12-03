@@ -195,10 +195,12 @@ func (r *recorder) WriteHeader(status int) {
 		r.ResponseWriter.WriteHeader(status)
 		return
 	}
+	// Delegate first: net/http panics on an invalid status before sending a
+	// header, and the recovery path must still be able to write the 500.
+	r.ResponseWriter.WriteHeader(status)
 	if !r.wroteHeader {
 		r.status, r.wroteHeader = status, true
 	}
-	r.ResponseWriter.WriteHeader(status)
 }
 
 func (r *recorder) Write(b []byte) (int, error) {
