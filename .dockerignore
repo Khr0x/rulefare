@@ -1,0 +1,10 @@
+.git
+.gitignore
+.DS_Store
+.opencode
+.github
+bin
+outputs
+propuesta
+*.coverprofile
+*.prof

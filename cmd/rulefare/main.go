@@ -22,9 +22,11 @@ const usage = `Usage:
   rulefare rules validate --schema FILE --ruleset FILE [--json]
   rulefare rules evaluate --schema FILE --ruleset FILE --context FILE --layer NAME --at RFC3339
   rulefare serve
+  rulefare healthcheck [--url http://127.0.0.1:8080/readyz] [--timeout 4s]
 
 serve reads RULEFARE_HTTP_ADDR (default 127.0.0.1:8080) and
 RULEFARE_SHUTDOWN_TIMEOUT (default 15s), and stops on SIGINT/SIGTERM.
+healthcheck is the container probe: it exits 0 only when /readyz returns HTTP 200.
 
 Exit codes: 0 success (including NO_MATCH), 1 input/evaluation/I/O failure, 2 usage error.
 `
@@ -45,6 +47,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return serve(ctx, args[1:], os.Getenv, stderr)
+	}
+	if len(args) >= 1 && args[0] == "healthcheck" {
+		return healthcheck(args[1:], stderr)
 	}
 	if len(args) < 2 || args[0] != "rules" || (args[1] != "validate" && args[1] != "evaluate") {
 		fmt.Fprint(stderr, usage)

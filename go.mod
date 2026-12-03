@@ -1,6 +1,6 @@
 module github.com/Khr0x/rulefare
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/google/cel-go v0.30.0

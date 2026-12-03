@@ -22,7 +22,7 @@ Rules behind every travel transaction.
 | CPU en reposo e I/O | [Medición local de sistema](./propuesta/mvp/benchmarks/2026-09-22/system/README.md): mediana 0,0027 % CPU; sin I/O de archivos/red en 4.100 evaluaciones observadas |
 | Límites runtime y payload (T3.9) | Implementados y medidos; agotamiento de recursos bloquea toda la evaluación sin fallback |
 | Corpus técnico (T1.6) | [32 casos revisados](./engine/testdata/README.md) por un agente independiente con enfoque financiero; snapshots y orden invertido; aceptación de tarifas reales separada |
-| F2 · plataforma | 🟡 En curso: `rulefare serve` con config por entorno y apagado ordenado (T1.1); frontera de dependencias como prueba Go (T1.2); PostgreSQL con migraciones embebidas y advisory lock (T1.3); logs de acceso, `X-Request-ID`, `traceparent` y recuperación de pánicos (T1.4); `/healthz` y `/readyz` (T1.5). Sin endpoints de negocio ni UI todavía |
+| F2 · plataforma | 🟡 En curso: `rulefare serve` con config por entorno y apagado ordenado (T1.1); frontera de dependencias como prueba Go (T1.2); PostgreSQL con migraciones embebidas y advisory lock (T1.3); logs de acceso, `X-Request-ID`, `traceparent` y recuperación de pánicos (T1.4); `/healthz` y `/readyz` (T1.5); imagen distroless y stack local con `docker compose up --wait` (T1.6). Sin endpoints de negocio ni UI todavía |
 | F3–F10 del MVP | Pendientes |
 | Verificación F1 | Build, suite, carrera, fuzzing, benchmark, CPU/I/O y `govulncheck` pasan en [CI de `main`](https://github.com/Khr0x/rulefare/actions/runs/35778045359); [artefacto de mediciones](https://github.com/Khr0x/rulefare/actions/runs/35778045359#artifacts) |
 
@@ -30,7 +30,7 @@ El motor, la documentación y el workflow ya están versionados. El [cierre téc
 
 ## Verificación local
 
-Requiere Go 1.27 o posterior. Use la última revisión de parche disponible.
+Requiere Go 1.27.4 o posterior. Use la última revisión de parche disponible.
 
 ```sh
 go build ./...
@@ -75,12 +75,14 @@ El [CI del merge `09ff1e2`](https://github.com/Khr0x/rulefare/actions/runs/35778
 ## Estructura
 
 ```text
-cmd/rulefare/ CLI con subcomandos rules y serve
+cmd/rulefare/ CLI con subcomandos rules, serve y healthcheck
 internal/     plataforma F2: config (platform), servidor HTTP (httpapi) y PostgreSQL (postgres)
 migrations/   esquema SQL versionado, embebido en el binario
 scripts/      runner de benchmarks local/contenedor
 engine/       motor neutral en Go + CEL, sin I/O
 propuesta/    alcance, roadmap y arquitectura objetivo
+Dockerfile    imagen multi-etapa: builder Go + distroless
+compose.yaml  stack local app + PostgreSQL con healthchecks
 .github/      CI propuesta
 ```
 
@@ -135,11 +137,22 @@ Las sondas exitosas se registran en nivel `DEBUG` para no saturar los logs; un `
 
 Los logs son JSON en stderr. Cada petición produce una línea `request` con `request_id`, `trace_id`, método, ruta sin query string, estado, bytes y duración; nunca cabeceras ni cuerpos. `X-Request-ID` se conserva si el cliente envía uno simple (hasta 128 caracteres `[A-Za-z0-9._-]`) y se devuelve siempre en la respuesta. Un `traceparent` W3C válido hace que el `trace_id` sea el del llamador. Un pánico en un handler se registra con su stack y responde `500` `application/problem+json` con código `INTERNAL_ERROR`, sin exponer el detalle. Tras SIGINT o SIGTERM deja de aceptar conexiones, espera las peticiones en curso y sale con `0`; si vence el plazo, cierra las conexiones y sale con `1`.
 
-Con un PostgreSQL local de prueba (Docker Compose llega en T1.6):
+### Stack local con Docker Compose
+
+La imagen es multi-etapa: compila en `golang` y ejecuta en `distroless` sin shell. Compose espera a que PostgreSQL esté saludable, arranca `serve` (que aplica las migraciones) y marca la app saludable solo cuando `/readyz` devuelve `200`. Como la imagen no incluye `curl`, el healthcheck usa `rulefare healthcheck`.
 
 ```sh
-docker run -d --rm --name rulefare-pg -p 127.0.0.1:55432:5432 \
-  -e POSTGRES_USER=rulefare -e POSTGRES_PASSWORD=rulefare -e POSTGRES_DB=rulefare postgres:18
+docker compose up --build --wait
+curl -s http://127.0.0.1:8080/readyz
+docker compose down      # conserva el volumen de PostgreSQL
+docker compose down -v   # borra también los datos locales
+```
+
+La app escucha en `127.0.0.1:8080` y PostgreSQL en `127.0.0.1:55432`; ambos puertos quedan en loopback. El stack usa credenciales locales `rulefare`/`rulefare`; para cambiarlas hay que editar ambos servicios de `compose.yaml` (usuario, contraseña y URI), o apuntar `RULEFARE_DATABASE_URL` a otra base. `compose.yaml` es un stack de desarrollo local, no un despliegue de producción.
+
+Para trabajar contra esa base sin contenedor de app:
+
+```sh
 RULEFARE_DATABASE_URL='postgres://rulefare:rulefare@127.0.0.1:55432/rulefare?sslmode=disable' \
   ./bin/rulefare serve
 ```
