@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -105,31 +106,56 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) (applied []int
 		return nil, fmt.Errorf("create schema_migrations: %w", err)
 	}
 
-	rows, err := conn.Query(ctx, "SELECT version, name, checksum FROM schema_migrations ORDER BY version")
+	done, err := readApplied(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	pending, err := pendingMigrations(migrations, done)
+	if err != nil {
+		return applied, err
+	}
+	for _, m := range pending {
+		if err := apply(ctx, conn, m); err != nil {
+			return applied, err
+		}
+		applied = append(applied, m.Version)
+	}
+	return applied, nil
+}
+
+type migrationQueryer interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func readApplied(ctx context.Context, q migrationQueryer) (map[int64]Migration, error) {
+	rows, err := q.Query(ctx, "SELECT version, name, checksum FROM schema_migrations ORDER BY version")
 	if err != nil {
 		return nil, fmt.Errorf("read schema_migrations: %w", err)
 	}
-	done := map[int64]Migration{}
-	var latest int64
+	defer rows.Close()
+	applied := map[int64]Migration{}
 	for rows.Next() {
 		var m Migration
 		if err := rows.Scan(&m.Version, &m.Name, &m.Checksum); err != nil {
-			rows.Close()
 			return nil, fmt.Errorf("read schema_migrations: %w", err)
 		}
-		done[m.Version] = m
-		latest = m.Version
+		applied[m.Version] = m
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read schema_migrations: %w", err)
 	}
+	return applied, nil
+}
 
-	byVersion := map[int64]Migration{}
+// pendingMigrations is the single integrity check used by both startup
+// (Migrate) and readiness (Pending). It rejects edited or removed migrations
+// and pending files numbered before the latest applied version.
+func pendingMigrations(migrations []Migration, applied map[int64]Migration) ([]Migration, error) {
+	byVersion := make(map[int64]Migration, len(migrations))
 	for _, m := range migrations {
 		byVersion[m.Version] = m
 	}
-	for version, record := range done {
+	for version, record := range applied {
 		file, ok := byVersion[version]
 		switch {
 		case !ok:
@@ -139,19 +165,23 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) (applied []int
 		}
 	}
 
+	var latest int64
+	for version := range applied {
+		if version > latest {
+			latest = version
+		}
+	}
+	var pending []Migration
 	for _, m := range migrations {
-		if _, ok := done[m.Version]; ok {
+		if _, ok := applied[m.Version]; ok {
 			continue
 		}
 		if m.Version < latest {
-			return applied, fmt.Errorf("migration %s is older than applied version %d; renumber it", m.Name, latest)
+			return nil, fmt.Errorf("migration %s is older than applied version %d; renumber it", m.Name, latest)
 		}
-		if err := apply(ctx, conn, m); err != nil {
-			return applied, err
-		}
-		applied = append(applied, m.Version)
+		pending = append(pending, m)
 	}
-	return applied, nil
+	return pending, nil
 }
 
 func apply(ctx context.Context, conn *pgxpool.Conn, m Migration) error {
@@ -176,8 +206,10 @@ func apply(ctx context.Context, conn *pgxpool.Conn, m Migration) error {
 	return nil
 }
 
-// Pending reports how many migrations in fsys are not yet applied. It fails
-// if schema_migrations does not exist, i.e. the database was never migrated.
+// Pending reports how many migrations in fsys are not yet applied. It runs
+// the same integrity check as Migrate: edited or removed migrations, and
+// pending files older than the latest applied version, are errors. Readiness
+// must fail for exactly the histories that would stop the next startup.
 func Pending(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) (int, error) {
 	migrations, err := LoadMigrations(fsys)
 	if err != nil {
@@ -190,28 +222,13 @@ func Pending(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) (int, error) {
 	if !exists {
 		return 0, errors.New("schema_migrations does not exist; the database was never migrated")
 	}
-	rows, err := pool.Query(ctx, "SELECT version FROM schema_migrations")
+	done, err := readApplied(ctx, pool)
 	if err != nil {
-		return 0, fmt.Errorf("read schema_migrations: %w", err)
+		return 0, err
 	}
-	applied := map[int64]bool{}
-	for rows.Next() {
-		var v int64
-		if err := rows.Scan(&v); err != nil {
-			rows.Close()
-			return 0, fmt.Errorf("read schema_migrations: %w", err)
-		}
-		applied[v] = true
+	pending, err := pendingMigrations(migrations, done)
+	if err != nil {
+		return 0, err
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("read schema_migrations: %w", err)
-	}
-	pending := 0
-	for _, m := range migrations {
-		if !applied[m.Version] {
-			pending++
-		}
-	}
-	return pending, nil
+	return len(pending), nil
 }

@@ -2,6 +2,7 @@ package tenancy
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -74,10 +75,7 @@ func (s *Store) CreateAPIKey(ctx context.Context, orgID OrgID) (APIKey, string, 
 	if err != nil {
 		return APIKey{}, "", fmt.Errorf("organization id: %w", err)
 	}
-	token, prefix, hash, err := newAPIKey()
-	if err != nil {
-		return APIKey{}, "", err
-	}
+	token, prefix, hash := newAPIKey()
 
 	var key APIKey
 	var storedOrgID string
@@ -143,9 +141,16 @@ func validCurrencyCode(currency string) bool {
 }
 
 func parseUUID(value string) (pgtype.UUID, error) {
-	var id pgtype.UUID
-	if err := id.Scan(strings.TrimSpace(value)); err != nil || !id.Valid {
+	value = strings.TrimSpace(value)
+	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
 		return pgtype.UUID{}, ErrInvalidUUID
 	}
+	raw, err := hex.DecodeString(value[0:8] + value[9:13] + value[14:18] + value[19:23] + value[24:36])
+	if err != nil {
+		return pgtype.UUID{}, ErrInvalidUUID
+	}
+	var id pgtype.UUID
+	copy(id.Bytes[:], raw)
+	id.Valid = true
 	return id, nil
 }

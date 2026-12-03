@@ -171,6 +171,9 @@ func readJSON(path string, target any) error {
 	if len(data) == 0 || data[0] != '{' {
 		return fmt.Errorf("%q must contain a JSON object", path)
 	}
+	if err := rejectDuplicateKeys(data); err != nil {
+		return fmt.Errorf("%q: %w", path, err)
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	decoder.UseNumber()
@@ -182,6 +185,68 @@ func readJSON(path string, target any) error {
 		return fmt.Errorf("%q must contain exactly one JSON object", path)
 	}
 	return nil
+}
+
+// rejectDuplicateKeys walks the token stream because encoding/json silently
+// keeps the last value for repeated object keys, including nested ones. A
+// typo such as two "rate" fields must fail instead of changing an outcome.
+func rejectDuplicateKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := scanJSONValue(decoder); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("unexpected trailing JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+func scanJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]struct{}{}
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return errors.New("JSON object key is not a string")
+			}
+			if _, duplicate := seen[key]; duplicate {
+				return fmt.Errorf("duplicate object key %q", key)
+			}
+			seen[key] = struct{}{}
+			if err := scanJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token() // closing '}'
+		return err
+	case '[':
+		for decoder.More() {
+			if err := scanJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token() // closing ']'
+		return err
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
 }
 
 func writeJSON(out io.Writer, value any) error {

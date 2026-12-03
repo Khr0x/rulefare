@@ -176,11 +176,16 @@ func TestJSONBoundary(t *testing.T) {
 	for _, content := range []string{
 		"", "null", "[]", "{", "{} {}", "{} trailing", `{"unknown": 1}`,
 		`{"version": 1}`, `{"variables": {"country": []}}`,
+		`{"version": 1, "version": 2}`,
+		`{"rules": [{"outcome": {"kind": "fixed", "fixed": {"amount": "1", "currency": "USD", "rate": "0.1", "rate": "0.2"}}}]}`,
 		strings.Repeat(" ", maxJSONBytes) + "{}",
 	} {
 		code, stdout, stderr := invoke("rules", "validate", "--schema", saveFile(t, content), "--ruleset", fixture("ruleset.json"))
 		if code != 1 || stdout != "" || stderr == "" {
 			t.Fatalf("invalid JSON accepted: %d, %s, %s", code, stdout, stderr)
+		}
+		if strings.Contains(content, `"rate": "0.2"`) && !strings.Contains(stderr, "duplicate object key") {
+			t.Fatalf("nested duplicate key not reported: %s", stderr)
 		}
 	}
 	for _, content := range []string{

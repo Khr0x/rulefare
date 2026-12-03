@@ -126,7 +126,7 @@ The `engine` package guide covers compilation and evaluation, schemas and rules,
 
 The CLI writes a result to stdout only once it reaches `Evaluate`. Exit code `0` means success, including `NO_MATCH`. Code `1` means a file, JSON, compilation, evaluation, or write error. Code `2` means incorrect usage or a malformed `--at` value. `--help` and `-h` work at the root and for subcommands.
 
-Each file can contain up to **8 MiB**, including whitespace, and must contain a single non-null JSON object. The decoder uses `DisallowUnknownFields` for struct fields and `UseNumber` to preserve integers. The engine validates context variables against the schema. The CLI rejects extra JSON documents and trailing text. Decoding errors omit values from the file.
+Each file can contain up to **8 MiB**, including whitespace, and must contain a single non-null JSON object. The decoder uses `DisallowUnknownFields` for struct fields and `UseNumber` to preserve integers. The engine validates context variables against the schema. The CLI rejects duplicate object keys at any depth before decoding, so a repeated field cannot silently override a value. It also rejects extra JSON documents and trailing text. Decoding errors omit values from the file.
 
 The `rules` commands run without external services or infrastructure setup and ignore `RULEFARE_*` environment variables.
 
@@ -137,7 +137,7 @@ This command binds the HTTP port, connects to PostgreSQL, applies pending migrat
 | Route | Purpose | Response |
 |---|---|---|
 | `GET /healthz` | Liveness check for the process itself | `200 {"status":"ok"}` |
-| `GET /readyz` | Readiness check for PostgreSQL connectivity and pending migrations, with a 2-second timeout | `200` with `"status":"ready"` or `503` with `"status":"not_ready"`. `checks` reports `ok` or `fail` for each dependency. Failure details go to the log |
+| `GET /readyz` | Readiness check for PostgreSQL connectivity, migration history integrity, and pending migrations, with a 2-second timeout | `200` with `"status":"ready"` or `503` with `"status":"not_ready"`. `checks` reports `ok` or `fail` for each dependency. Failure details go to the log |
 
 Successful probes are logged at `DEBUG`. Failed `/readyz` requests are logged at `WARN`. The server takes its configuration from environment variables. Invalid values stop startup with exit code `1` and a log entry naming the affected variables.
 
@@ -147,7 +147,7 @@ Successful probes are logged at `DEBUG`. Failed `/readyz` requests are logged at
 | `RULEFARE_DATABASE_URL` | Required | PostgreSQL connection string. Its value is omitted from logs |
 | `RULEFARE_SHUTDOWN_TIMEOUT` | `15s` | Time allowed for in-flight requests to finish after SIGINT or SIGTERM |
 
-The server writes JSON logs to stderr. Each request produces a `request` record with `request_id`, `trace_id`, method, path, status, response bytes, and duration. The record omits query strings, headers, and bodies. The server preserves valid client-supplied `X-Request-ID` values of up to 128 characters matching `[A-Za-z0-9._-]` and always returns an ID in the response. A valid W3C `traceparent` supplies the caller's `trace_id`. A handler panic is logged with its stack trace and returns a generic `500` `application/problem+json` response with code `INTERNAL_ERROR`. On SIGINT or SIGTERM, the server stops accepting connections, waits for in-flight requests, and exits with `0`. If the shutdown timeout expires, it closes the connections and exits with `1`.
+The server writes JSON logs to stderr. Each request produces a `request` record with `request_id`, `trace_id`, method, path, status, response bytes, and duration. The record omits query strings, headers, and bodies. The server preserves valid client-supplied `X-Request-ID` values of up to 128 characters matching `[A-Za-z0-9._-]` and always returns an ID in the response. A valid W3C `traceparent` supplies the caller's `trace_id`. A handler panic is logged with its type and stack trace, never the raw panic value. If no response has started, it returns a generic `500` `application/problem+json` response with code `INTERNAL_ERROR`. If headers were already on the wire, the server aborts the connection so the client cannot accept a truncated response. On SIGINT or SIGTERM, the server stops accepting connections, waits for in-flight requests, and exits with `0`. If the shutdown timeout expires, it closes the connections and exits with `1`.
 
 ### Local Docker Compose stack
 
@@ -173,7 +173,7 @@ RULEFARE_DATABASE_URL='postgres://rulefare:rulefare@127.0.0.1:55432/rulefare?ssl
 
 `orgs create` and `apikeys create|revoke` write directly to PostgreSQL. They read `RULEFARE_DATABASE_URL` and expect the schema to be migrated; `serve` applies pending migrations at startup. The commands keep HTTP and admin concerns out of the server process.
 
-`apikeys create` prints the full key exactly once. Only its 8-character public prefix and the SHA-256 hash of the secret are stored, so a lost key must be replaced. `apikeys revoke` is scoped by organization and is idempotent.
+`apikeys create` prints the full key exactly once. Only its 8-character public prefix and the SHA-256 hash of the secret are stored, so a lost key must be replaced. If writing the output fails, the command revokes the new key and reports its public ID. `apikeys revoke` is scoped by organization and is idempotent.
 
 ```sh
 docker compose up --build --wait

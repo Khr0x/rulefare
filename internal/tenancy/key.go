@@ -6,15 +6,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
-	"fmt"
 	"strings"
 )
 
 const (
-	tokenPrefix  = "rf"
-	prefixBytes  = 5 // base32 without padding: exactly 8 characters.
-	secretBytes  = 32
-	prefixLength = 8
+	tokenPrefix = "rf"
+	prefixBytes = 5 // base32 without padding: exactly 8 characters.
+	secretBytes = 32
 )
 
 var prefixEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -23,21 +21,17 @@ var prefixEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 // SHA-256 hash of the secret part. Both parts use lowercase base32, so the two
 // underscores are unambiguous delimiters. T2.3 will hash that same secret text
 // during authentication.
-func newAPIKey() (token, prefix string, hash [sha256.Size]byte, err error) {
+//
+// crypto/rand.Read never returns an error in this Go version: it fills the
+// buffer or terminates the process. The encoding fixes the prefix length.
+func newAPIKey() (token, prefix string, hash [sha256.Size]byte) {
 	var prefixRaw [prefixBytes]byte
-	if _, err := rand.Read(prefixRaw[:]); err != nil {
-		return "", "", hash, fmt.Errorf("generate API key prefix: %w", err)
-	}
+	rand.Read(prefixRaw[:])
 	prefix = strings.ToLower(prefixEncoding.EncodeToString(prefixRaw[:]))
-	if len(prefix) != prefixLength {
-		return "", "", hash, fmt.Errorf("generated prefix has length %d, want %d", len(prefix), prefixLength)
-	}
 
 	secretRaw := make([]byte, secretBytes)
-	if _, err := rand.Read(secretRaw); err != nil {
-		return "", "", hash, fmt.Errorf("generate API key secret: %w", err)
-	}
+	rand.Read(secretRaw)
 	secret := strings.ToLower(prefixEncoding.EncodeToString(secretRaw))
 	hash = sha256.Sum256([]byte(secret))
-	return tokenPrefix + "_" + prefix + "_" + secret, prefix, hash, nil
+	return tokenPrefix + "_" + prefix + "_" + secret, prefix, hash
 }

@@ -198,6 +198,50 @@ func TestMigrateSerializesConcurrentRuns(t *testing.T) {
 	}
 }
 
+func TestPendingRefusesInconsistentHistory(t *testing.T) {
+	cases := map[string]struct {
+		first map[string]string
+		later map[string]string
+		want  string
+	}{
+		"edited file": {
+			first: twoTables,
+			later: map[string]string{"0001_first.sql": "CREATE TABLE first (id TEXT);", "0002_second.sql": twoTables["0002_second.sql"]},
+			want:  "was modified",
+		},
+		"removed file": {
+			first: twoTables,
+			later: map[string]string{"0002_second.sql": twoTables["0002_second.sql"]},
+			want:  "missing from this binary",
+		},
+		"file older than applied": {
+			first: map[string]string{
+				"0001_first.sql": twoTables["0001_first.sql"],
+				"0005_newer.sql": "SELECT 1;",
+			},
+			later: map[string]string{
+				"0001_first.sql":  twoTables["0001_first.sql"],
+				"0002_second.sql": twoTables["0002_second.sql"],
+				"0005_newer.sql":  "SELECT 1;",
+			},
+			want: "older than applied",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			pool := pgtest.Schema(t)
+			ctx := context.Background()
+			if _, err := postgres.Migrate(ctx, pool, files(tc.first)); err != nil {
+				t.Fatal(err)
+			}
+			_, err := postgres.Pending(ctx, pool, files(tc.later))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Pending err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestOpenHidesConnectionString(t *testing.T) {
 	_, err := postgres.Open(context.Background(), "postgres://user:s3cret@%zz/db")
 	if err == nil || strings.Contains(err.Error(), "s3cret") {

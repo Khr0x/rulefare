@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -83,13 +84,21 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 		w.Header().Set(headerRequestID, info.requestID)
 
 		rec := &recorder{ResponseWriter: w}
+		var panicked, aborted bool
 		defer func() {
-			if v := recover(); v != nil {
-				if v == http.ErrAbortHandler {
-					panic(v) // net/http's signal to abort silently.
-				}
-				info.logger.Error("panic", "panic", v, "stack", string(debug.Stack()))
-				if !rec.wroteHeader {
+			v := recover()
+			if v == http.ErrAbortHandler {
+				panic(v) // net/http's signal to abort silently.
+			}
+			if v != nil {
+				panicked = true
+				aborted = rec.wroteHeader
+				info.logger.Error("panic",
+					"panic_type", fmt.Sprintf("%T", v),
+					"stack", string(debug.Stack()),
+					"response_started", aborted,
+				)
+				if !aborted {
 					writeInternalError(rec, info.requestID)
 				}
 			}
@@ -98,6 +107,8 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 			}
 			level := slog.LevelInfo
 			switch {
+			case panicked:
+				level = slog.LevelError
 			case probePaths[r.URL.Path] && rec.status < 400:
 				level = slog.LevelDebug
 			case probePaths[r.URL.Path]:
@@ -105,13 +116,26 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 			case rec.status >= 500:
 				level = slog.LevelError
 			}
-			info.logger.Log(r.Context(), level, "request",
+			attrs := []any{
 				"method", r.Method,
 				"path", r.URL.Path,
 				"status", rec.status,
 				"bytes", rec.bytes,
-				"duration_ms", float64(time.Since(start).Microseconds())/1000,
-			)
+				"duration_ms", float64(time.Since(start).Microseconds()) / 1000,
+			}
+			if panicked {
+				attrs = append(attrs, "failure", "panic")
+				if aborted {
+					attrs = append(attrs, "aborted", true)
+				}
+			}
+			info.logger.Log(r.Context(), level, "request", attrs...)
+			if aborted {
+				// Headers are already on the wire, so a 500 cannot replace
+				// them. Abort the connection instead of letting the client
+				// accept a truncated 200 as a complete response.
+				panic(http.ErrAbortHandler)
+			}
 		}()
 		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), ctxKey{}, info)))
 	})

@@ -10,10 +10,7 @@ import (
 func TestNewAPIKey(t *testing.T) {
 	seen := make(map[string]bool, 100)
 	for range 100 {
-		token, prefix, hash, err := newAPIKey()
-		if err != nil {
-			t.Fatal(err)
-		}
+		token, prefix, hash := newAPIKey()
 		if seen[token] {
 			t.Fatalf("duplicate token %q", token)
 		}
@@ -26,8 +23,8 @@ func TestNewAPIKey(t *testing.T) {
 		if parts[1] != prefix {
 			t.Fatalf("token prefix %q does not match returned prefix %q", parts[1], prefix)
 		}
-		if len(prefix) != prefixLength {
-			t.Fatalf("prefix %q has length %d, want %d", prefix, len(prefix), prefixLength)
+		if len(prefix) != 8 {
+			t.Fatalf("prefix %q has length %d, want 8", prefix, len(prefix))
 		}
 		for _, r := range prefix {
 			if r < 'a' || r > 'z' {
@@ -51,10 +48,22 @@ func TestNewAPIKey(t *testing.T) {
 }
 
 func TestParseUUID(t *testing.T) {
-	if _, err := parseUUID("00000000-0000-0000-0000-000000000000"); err != nil {
+	const valid = "93fe73b1-2552-4999-b1be-c1fd15f49f45"
+	if _, err := parseUUID(valid); err != nil {
 		t.Fatalf("valid UUID rejected: %v", err)
 	}
-	for _, value := range []string{"", "not-a-uuid", "00000000-0000-0000-0000-00000000000"} {
+	if _, err := parseUUID(strings.ToUpper(valid)); err != nil {
+		t.Fatalf("uppercase UUID rejected: %v", err)
+	}
+	for _, value := range []string{
+		"",
+		"not-a-uuid",
+		"93fe73b1_2552_4999_b1be_c1fd15f49f45", // underscores instead of hyphens
+		"93fe73b125524999b1bec1fd15f49f45",     // no separators
+		"{93fe73b1-2552-4999-b1be-c1fd15f49f45}",
+		"93fe73b1-2552-4999-b1be-c1fd15f49f4",
+		"93fe73b1-2552-4999-b1be-c1fd15f49f4g",
+	} {
 		if _, err := parseUUID(value); err != ErrInvalidUUID {
 			t.Fatalf("parseUUID(%q) error = %v, want %v", value, err, ErrInvalidUUID)
 		}

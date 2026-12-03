@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/Khr0x/rulefare/internal/postgres"
 	"github.com/Khr0x/rulefare/internal/tenancy"
@@ -147,7 +148,20 @@ func apiKeysCreate(ctx context.Context, args []string, getenv func(string) strin
 		return fail(stderr, err)
 	}
 	if _, err := fmt.Fprintf(stdout, "api_key_id: %s\napi_key: %s\n", key.ID, token); err != nil {
-		return fail(stderr, err)
+		// The key is active before its secret reaches the operator. Revoke it
+		// with a fresh context even if the request was cancelled, so a failed
+		// write cannot leave an unusable key active. If revocation also fails,
+		// report the public ID so an operator can revoke it manually; never log
+		// the secret.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		revokeErr := store.RevokeAPIKey(cleanupCtx, tenancy.OrgID(*orgID), key.ID)
+		if revokeErr != nil {
+			fmt.Fprintf(stderr, "rulefare: write API key output: %v; revoke API key %s manually: %v\n", err, key.ID, revokeErr)
+		} else {
+			fmt.Fprintf(stderr, "rulefare: write API key output: %v; API key %s was revoked\n", err, key.ID)
+		}
+		return 1
 	}
 	return 0
 }

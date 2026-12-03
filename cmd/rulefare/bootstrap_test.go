@@ -80,6 +80,22 @@ func TestBootstrapLifecycle(t *testing.T) {
 		t.Fatalf("stored prefix/hash do not match the generated token")
 	}
 
+	malformedID := strings.ReplaceAll(keyID, "-", "_")
+	code, stdout, stderr = run("apikeys", "revoke", "--org", orgID, "--id", malformedID)
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "API key id: must be a UUID") {
+		t.Fatalf("malformed key id: code %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	var revoked bool
+	if err := pool.QueryRow(ctx,
+		`SELECT revoked_at IS NOT NULL FROM api_key WHERE organization_id = $1::uuid AND id = $2::uuid`,
+		orgID, keyID,
+	).Scan(&revoked); err != nil {
+		t.Fatal(err)
+	}
+	if revoked {
+		t.Fatal("a malformed UUID revoked the key")
+	}
+
 	code, stdout, stderr = run("apikeys", "revoke", "--org", orgID, "--id", keyID)
 	if code != 0 || stderr != "" || !strings.Contains(stdout, keyID) {
 		t.Fatalf("apikeys revoke: code %d, stdout %q, stderr %q", code, stdout, stderr)
@@ -143,6 +159,55 @@ func TestBootstrapLifecycle(t *testing.T) {
 	code, _, stderr = run("apikeys", "revoke", "--org", orgID, "--id", "00000000-0000-0000-0000-000000000000")
 	if code != 1 || !strings.Contains(stderr, "API key not found") {
 		t.Fatalf("missing key: code %d, stderr %q", code, stderr)
+	}
+}
+
+func TestBootstrapRevokesKeyWhenOutputFails(t *testing.T) {
+	ctx := context.Background()
+	url := pgtest.SchemaURL(t)
+	pool, err := postgres.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if _, err := postgres.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(key string) string {
+		if key == "RULEFARE_DATABASE_URL" {
+			return url
+		}
+		return ""
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := bootstrap(ctx, []string{"orgs", "create", "--name", "Output Failure", "--currency", "MXN"}, getenv, &stdout, &stderr)
+	if code != 0 || stderr.Len() != 0 {
+		t.Fatalf("orgs create: code %d, stderr %q", code, stderr.String())
+	}
+	orgID := outputField(t, stdout.String(), "organization_id")
+
+	var writeErr bytes.Buffer
+	code = bootstrap(ctx, []string{"apikeys", "create", "--org", orgID}, getenv, brokenWriter{}, &writeErr)
+	if code != 1 {
+		t.Fatalf("apikeys create with a failing writer = %d, want 1", code)
+	}
+	var keyID string
+	var revoked bool
+	if err := pool.QueryRow(ctx,
+		`SELECT id::text, revoked_at IS NOT NULL FROM api_key WHERE organization_id = $1::uuid`,
+		orgID,
+	).Scan(&keyID, &revoked); err != nil {
+		t.Fatal(err)
+	}
+	if !revoked {
+		t.Fatal("failed output left the API key active")
+	}
+	if !strings.Contains(writeErr.String(), keyID) || !strings.Contains(writeErr.String(), "was revoked") {
+		t.Fatalf("stderr does not report the revoked key ID: %q", writeErr.String())
+	}
+	if strings.Contains(writeErr.String(), "rf_") || strings.Contains(writeErr.String(), "api_key: ") {
+		t.Fatalf("stderr leaks the secret: %q", writeErr.String())
 	}
 }
 
