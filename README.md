@@ -30,7 +30,7 @@ El motor, la documentación y el workflow ya están versionados. El [cierre téc
 
 ## Verificación local
 
-Requiere Go 1.27 o posterior. Use la última revisión de parche disponible.
+Requiere Go 1.27.4 o posterior. Use la última revisión de parche disponible.
 
 ```sh
 go build ./...
