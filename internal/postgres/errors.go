@@ -3,8 +3,14 @@ package postgres
 import (
 	"errors"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// IsNoRows reports whether a query returned no rows.
+func IsNoRows(err error) bool {
+	return errors.Is(err, pgx.ErrNoRows)
+}
 
 // IsForeignKeyViolation reports a PostgreSQL foreign-key violation without
 // exposing pgconn to repository packages.
