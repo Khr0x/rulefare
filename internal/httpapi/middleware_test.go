@@ -243,6 +243,47 @@ func TestObserveAbortsPanicAfterHeaders(t *testing.T) {
 	}
 }
 
+func TestObserveAbortsPanicAfterFlush(t *testing.T) {
+	var flushErr error
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flushErr = http.NewResponseController(w).Flush()
+		panic("late flush")
+	})
+	var logs bytes.Buffer
+	rec := httptest.NewRecorder()
+	func() {
+		defer func() {
+			if got := recover(); got != http.ErrAbortHandler {
+				t.Fatalf("recovered %v, want http.ErrAbortHandler", got)
+			}
+		}()
+		observe(slog.New(slog.NewJSONHandler(&logs, nil)), h).
+			ServeHTTP(rec, httptest.NewRequest("GET", "/stream", nil))
+		t.Fatal("handler panic did not abort the flushed response")
+	}()
+
+	if flushErr != nil {
+		t.Fatalf("Flush: %v", flushErr)
+	}
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("response = %d %q; flush starts an empty 200", rec.Code, rec.Body.String())
+	}
+	raw := logs.String()
+	if strings.Contains(raw, "late flush") {
+		t.Fatalf("logs leak the panic value: %s", raw)
+	}
+	lines := decodeLogs(t, raw)
+	panicEntry := lines[0]
+	if panicEntry["msg"] != "panic" || panicEntry["response_started"] != true {
+		t.Fatalf("panic log = %v", panicEntry)
+	}
+	entry := accessLog(t, lines)
+	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
+		entry["failure"] != "panic" || entry["aborted"] != true {
+		t.Fatalf("access log = %v", entry)
+	}
+}
+
 func TestObserveRepanicsAbortHandler(t *testing.T) {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
 	defer func() {

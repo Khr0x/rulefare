@@ -197,5 +197,21 @@ func (r *recorder) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// FlushError records the implicit 200 that a flush can send before the first
+// Write. http.ResponseController calls this method when available.
+func (r *recorder) FlushError() error {
+	if err := http.NewResponseController(r.ResponseWriter).Flush(); err != nil {
+		return err
+	}
+	if !r.wroteHeader {
+		r.status, r.wroteHeader = http.StatusOK, true
+	}
+	return nil
+}
+
+func (r *recorder) Flush() {
+	_ = r.FlushError()
+}
+
 // Unwrap lets http.ResponseController reach the underlying writer.
 func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
