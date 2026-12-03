@@ -1,14 +1,14 @@
 # Rulefare
 
-**Plataforma en desarrollo para agencias y operadores de viajes.**
+**A platform in development for travel agencies and operators.**
 
-Su primer producto previsto es **Commission Cloud**. Ayudará a los equipos de Finanzas a comparar las comisiones que esperan cobrar con los depósitos de sus proveedores y a explicar las diferencias. [Alcance del MVP](./propuesta/mvp/travel_commission_engine_alcance_v1.md)
+Its first planned product is **Commission Cloud**. It will help finance teams compare the commissions they expect to collect with supplier deposits and explain any differences. [MVP scope](./propuesta/mvp/travel_commission_engine_alcance_v1.md)
 
-Hoy puedes usar el motor de reglas en Go o desde la CLI. Recibe las reglas comerciales, el contexto de una operación y su fecha efectiva. Selecciona la regla aplicable de forma determinista y devuelve una traza que explica la decisión.
+The rules engine is available as a Go package and through the CLI. Given a set of commercial rules, the context of a transaction, and an effective date, it deterministically selects the applicable rule and returns a decision trace.
 
-## Inicio rápido
+## Quick start
 
-Estos comandos se ejecutan desde la raíz del repositorio con Go 1.27.4 o posterior.
+Run these commands from the repository root with Go 1.27.4 or later.
 
 ```sh
 mkdir -p bin
@@ -24,38 +24,38 @@ go build -o bin/rulefare ./cmd/rulefare
   --at 2026-07-01T00:00:00Z
 ```
 
-El ejemplo devuelve `MATCH`, selecciona `HOTELBEDS_MX` y muestra la tasa `0.17` junto con la traza. [Referencia de la CLI](#cli)
+The example returns `MATCH`, selects `HOTELBEDS_MX`, and shows the rate `0.17` along with the trace. [CLI reference](#cli)
 
-También puedes levantar el servidor HTTP con PostgreSQL y aplicar las migraciones al arrancar. [Stack local con Docker Compose](#stack-local-con-docker-compose)
+You can also run the HTTP server with PostgreSQL and apply migrations at startup. [Local Docker Compose stack](#local-docker-compose-stack)
 
-## Estado actual
+## Current status
 
-El motor de reglas y su CLI están implementados. La plataforma ya arranca con PostgreSQL, aplica las migraciones de organizaciones y claves API y expone sondas de salud. El cálculo de importes, la API de negocio, la interfaz y la conciliación siguen en el roadmap. [Roadmap del MVP](./propuesta/mvp/roadmap.md)
+The rules engine and its CLI are implemented. The platform starts with PostgreSQL, applies organization and API key migrations, and exposes health probes. Commission amount calculations, the business API, the user interface, and reconciliation are on the roadmap. [MVP roadmap](./propuesta/mvp/roadmap.md)
 
-| Área | Estado verificable |
+| Area | Verified status |
 |---|---|
-| Contratos, validación y compilación CEL | Implementados |
-| Vigencia, scope, evaluación CEL y `NO_MATCH` | Implementados |
-| Ranking por especificidad, prioridad y empate bloqueante | Implementados; el ID solo estabiliza la presentación |
-| Validación de `Layer`, `EffectiveAt` y `Context` (T2.7) | Implementada antes de cualquier regla; errores tipados y normalización |
-| Copia profunda del outcome devuelto (T2.8) | Implementada y probada |
-| Trace (T2.5) | Especificidad, desempates y errores CEL sanitizados; pruebas locales de estabilidad y privacidad |
-| CLI `rules validate/evaluate` (T3.1/T3.2) | Implementada y probada sin servicios externos |
-| Evaluación concurrente (T3.3) | Pruebas dedicadas de determinismo y aislamiento pasan con `-race` |
-| Fuzzing de rulesets, CEL/scopes y contextos (T3.4) | Tres targets con semillas versionadas; campañas locales sin fallos y ejecución breve configurada en CI |
-| Benchmarks y perfiles (T3.5/T3.6/T3.9) | Límites activos; regresión de la baseline de evaluación corregida, control de condiciones únicas medido |
-| Documentación de API, CLI, errores y límites (T3.8) | [Guía del paquete](./engine/README.md), contratos y ejemplos verificados localmente |
-| CPU en reposo e I/O | [Medición local de sistema](./propuesta/mvp/benchmarks/2026-09-22/system/README.md): mediana 0,0027 % CPU; sin I/O de archivos/red en 4.100 evaluaciones observadas |
-| Límites runtime y payload (T3.9) | Implementados y medidos; agotamiento de recursos bloquea toda la evaluación sin fallback |
-| Corpus técnico (T1.6) | [32 casos revisados](./engine/testdata/README.md) por un agente independiente con enfoque financiero; snapshots y orden invertido; aceptación de tarifas reales separada |
-| F2 · plataforma | 🟡 En curso: `rulefare serve` con config por entorno y apagado ordenado (T1.1); frontera de dependencias como prueba Go (T1.2); PostgreSQL con migraciones embebidas y advisory lock (T1.3); logs de acceso, `X-Request-ID`, `traceparent` y recuperación de pánicos (T1.4); `/healthz` y `/readyz` (T1.5); imagen distroless y stack local con `docker compose up --wait` (T1.6); migraciones `organization` y `api_key` (T2.1). Sin endpoints de negocio ni UI todavía |
-| Verificación F1 | Build, pruebas, detección de carreras, fuzzing, benchmarks, CPU/I/O y `govulncheck` completados. [CI del cierre de F1](https://github.com/Khr0x/rulefare/actions/runs/35778045359), [artefacto de mediciones](https://github.com/Khr0x/rulefare/actions/runs/35778045359#artifacts) |
+| Contracts, validation, and CEL compilation | Implemented |
+| Effective dates, scope, CEL evaluation, and `NO_MATCH` | Implemented |
+| Ranking by specificity and priority | Ties block selection. IDs stabilize display order |
+| `Layer`, `EffectiveAt`, and `Context` validation (T2.7) | Runs before any rule evaluation, with typed errors and input normalization |
+| Deep copy of returned outcomes (T2.8) | Implemented and tested |
+| Decision trace (T2.5) | Records specificity, tie-breaking, and sanitized CEL errors. Local tests cover stability and privacy |
+| `rules validate` and `rules evaluate` (T3.1/T3.2) | Implemented and tested without external services |
+| Concurrent evaluation (T3.3) | Dedicated determinism and isolation tests pass with `-race` |
+| Fuzzing for rulesets, CEL, scopes, and contexts (T3.4) | Three targets with versioned seeds passed local campaigns and run briefly in CI |
+| Benchmarks and profiling (T3.5/T3.6/T3.9) | Resource limits are active. The evaluation baseline regression was fixed, and the benchmark with distinct conditions was measured |
+| API, CLI, error, and limit documentation (T3.8) | Contracts and examples were verified locally. [Package guide](./engine/README.md) |
+| Idle CPU and I/O | Median idle CPU usage of 0.0027%. Zero file or network I/O across 4,100 observed evaluations. [Local system measurements](./propuesta/mvp/benchmarks/2026-09-22/system/README.md) |
+| Runtime and payload limits (T3.9) | Implemented and measured. Resource exhaustion stops the entire evaluation and prevents fallback |
+| Technical corpus (T1.6) | An independent finance-focused reviewer checked 32 cases using snapshots and reversed rule order. Acceptance of real-world rates is tracked separately. [Reviewed cases](./engine/testdata/README.md) |
+| F2 platform | In progress. Includes `rulefare serve` with environment configuration and graceful shutdown (T1.1), an engine dependency boundary enforced by tests (T1.2), PostgreSQL with embedded migrations and an advisory lock (T1.3), structured logs, `X-Request-ID`, `traceparent`, and panic recovery (T1.4), `/healthz` and `/readyz` (T1.5), a distroless image and a local stack with `docker compose up --wait` (T1.6), and `organization` and `api_key` migrations (T2.1) |
+| F1 verification | Build, tests, race detection, fuzzing, benchmarks, CPU and I/O measurements, and `govulncheck` completed. [F1 CI run](https://github.com/Khr0x/rulefare/actions/runs/35778045359), [measurement artifacts](https://github.com/Khr0x/rulefare/actions/runs/35778045359#artifacts) |
 
-El motor, la documentación y el workflow ya están versionados. El [cierre técnico de F1](./propuesta/mvp/verificacion/2026-09-22/README.md#cierre-técnico-de-f1) se apoya en el CI del commit de merge `09ff1e2`; los cortes anteriores quedan como historial.
+The engine, documentation, and CI workflow are versioned together. The technical acceptance of F1 is backed by the CI run for merge commit `09ff1e2`. [F1 technical acceptance](./propuesta/mvp/verificacion/2026-09-22/README.md#cierre-técnico-de-f1)
 
-## Verificación local
+## Local verification
 
-Requiere Go 1.27.4 o posterior. Use la última revisión de parche disponible.
+Use Go 1.27.4 or later and install `govulncheck` to run the vulnerability scan.
 
 ```sh
 go build ./...
@@ -66,11 +66,11 @@ go vet ./...
 govulncheck ./...
 ```
 
-Los resultados del cierre técnico del motor están en el [plan de F1](./propuesta/mvp/f1_motor_reglas_plan_implementacion.md#estado-verificado-al-2026-09-22).
+The F1 implementation plan records the engine's technical acceptance results. [F1 implementation plan](./propuesta/mvp/f1_motor_reglas_plan_implementacion.md#estado-verificado-al-2026-09-22)
 
 ## Fuzzing
 
-Las semillas de `engine/fuzz_test.go` se ejecutan con `go test ./...` y `go test -race ./...`. Para generar entradas nuevas, ejecutar cada target por separado:
+`go test ./...` and `go test -race ./...` run the seeds in `engine/fuzz_test.go`. Run each target separately to generate new inputs.
 
 ```sh
 go test ./engine -run '^$' -fuzz '^FuzzCompileRuleset$' -fuzztime=10s -parallel=2 -timeout=2m
@@ -78,136 +78,138 @@ go test ./engine -run '^$' -fuzz '^FuzzRuleCondition$' -fuzztime=10s -parallel=2
 go test ./engine -run '^$' -fuzz '^FuzzEvaluateContext$' -fuzztime=10s -parallel=2 -timeout=2m
 ```
 
-`FuzzCompileRuleset` parte de los fixtures válidos e inválidos y verifica compilación determinista, entrada inalterada y resolución independiente del orden de reglas. `FuzzRuleCondition` varía CEL y scopes sin depender de que una mutación conserve JSON válido. `FuzzEvaluateContext` explora entradas inesperadas y verifica estados/errores coherentes, trace sanitizado, determinismo y aislamiento al modificar resultados devueltos.
+`FuzzCompileRuleset` starts from valid and invalid fixtures. It checks that compilation is deterministic, the inputs stay intact, and resolution is independent of rule order. `FuzzRuleCondition` varies CEL expressions and scopes independently of JSON generation. `FuzzEvaluateContext` exercises unexpected inputs and checks that statuses and errors stay consistent, traces are sanitized, and modifying returned results leaves later evaluations unchanged.
 
-El harness limita sus entradas a 64 KiB para acotar las campañas; no es un límite de producción; los límites T3.9 se aplican dentro del motor. El CI configura 10 segundos por target con dos workers. Go guarda los fallos reproducibles en `engine/testdata/fuzz/`; esos casos deben conservarse como regresiones. La [ejecución remota del merge `09ff1e2`](https://github.com/Khr0x/rulefare/actions/runs/35778045359) pasó con los tres targets.
+The fuzz harness caps inputs at 64 KiB to bound each campaign. Production uses the engine's T3.9 limits. CI runs each target for 10 seconds with two workers. Go saves reproducible failures to `engine/testdata/fuzz/` so they can be kept as regression cases. All three targets passed in CI for merge commit `09ff1e2`. [CI run](https://github.com/Khr0x/rulefare/actions/runs/35778045359)
 
-## Rendimiento
+## Performance
 
 ```sh
 bash scripts/benchmark.sh bin/benchmarks-local
 bash scripts/benchmark.sh bin/benchmarks-container --container
 ```
 
-El runner mide throughput/asignaciones con 10, 100 y 10.000 candidatas, compilación de 10.000 reglas, p95/p99 de 100 candidatas y memoria en un proceso nuevo. Guarda métricas, entorno, commit, estado del árbol y hashes de fuentes. El modo contenedor usa Docker con 1 CPU y 512 MiB; el modo local solo fija `GOMAXPROCS` y el límite suave de Go.
+The benchmark runner measures throughput and allocations with 10, 100, and 10,000 candidate rules, compile performance with 10,000 rules, p95 and p99 latency with 100 candidates, and memory in a fresh process. It records metrics, the environment, the commit, the working tree status, and source hashes. Container mode runs Docker with 1 CPU and 512 MiB. Local mode sets `GOMAXPROCS` and Go's soft memory limit.
 
-La [baseline del 2026-09-22](./propuesta/mvp/benchmarks/2026-09-22/README.md) registra p95 **0,497 ms**, p99 **0,643 ms** y **47.598 B/op** para 100 candidatas en Linux arm64. El RSS original tras GC con 10.000 reglas fue **136,7 MiB**. El [perfilado T3.6](./propuesta/mvp/benchmarks/2026-09-22/t3.6/README.md) identificó programas CEL duplicados: reutilizar condiciones idénticas reduce el RSS a **29,5 MiB**, con p95/p99 de 0,409/0,435 ms. La [segunda optimización T3.6](./propuesta/mvp/benchmarks/2026-09-22/t3.6-unique/README.md) elimina funciones CEL no utilizadas de las tablas de evaluación y reduce el control de condiciones únicas a **86,4 MiB** de RSS mediano (tres procesos), desde la lectura histórica de 145,3 MiB. La latencia final p95/p99 es **0,417/0,434 ms**. T3.6 quedó completada y la [medición de CI del merge](https://github.com/Khr0x/rulefare/actions/runs/35778045359) conserva evidencia del corpus técnico de 32 casos. F1 está cerrada técnicamente; la aceptación de tarifas reales es separada.
+The September 22, 2026 baseline recorded p95 latency of **0.497 ms**, p99 latency of **0.643 ms**, and **47,598 B/op** for 100 candidates on Linux arm64. RSS after garbage collection with 10,000 rules was **136.7 MiB**. T3.6 profiling identified duplicate CEL programs. Reusing identical conditions cut RSS to **29.5 MiB**, with p95 and p99 latency of 0.409 and 0.435 ms. The second optimization removed unused functions from the evaluation tables and brought median RSS for the distinct-condition benchmark down to **86.4 MiB** from **145.3 MiB**. Final p95 and p99 latency was **0.417 and 0.434 ms**. The F1 CI run includes evidence for the 32-case technical corpus. Acceptance of real-world rates is tracked separately. [Baseline](./propuesta/mvp/benchmarks/2026-09-22/README.md), [T3.6 profiling](./propuesta/mvp/benchmarks/2026-09-22/t3.6/README.md), [distinct-condition optimization](./propuesta/mvp/benchmarks/2026-09-22/t3.6-unique/README.md), [CI run](https://github.com/Khr0x/rulefare/actions/runs/35778045359)
 
-La [primera medición T3.9](./propuesta/mvp/benchmarks/2026-09-22/t3.9/README.md) elevó la evaluación de 100 candidatas de 127 a 206 µs. La [optimización posterior](./propuesta/mvp/benchmarks/2026-09-22/t3.9-optimization/README.md), con todas las protecciones activas, reduce la baseline con condiciones repetidas a **19,8 µs**, **15.882 B/op** y **143 asignaciones/op**; p95/p99 **0,042/0,057 ms**. El control de 100 condiciones distintas registra **124,1 µs** y el RSS único mediano sigue en **94,6 MiB**. La regresión de la baseline original queda corregida; no se extrapola a cualquier mezcla de reglas.
+The initial T3.9 measurements showed that evaluation with 100 candidates increased from 127 to 206 µs. The subsequent optimization kept all safeguards active and brought the repeated-condition baseline to **19.8 µs**, **15,882 B/op**, and **143 allocations/op**, with p95 and p99 latency of **0.042 and 0.057 ms**. The benchmark with 100 distinct conditions recorded **124.1 µs**, and median RSS for distinct conditions remained **94.6 MiB**. The baseline regression was resolved. Performance depends on the mix of rules being evaluated. [Initial T3.9 measurements](./propuesta/mvp/benchmarks/2026-09-22/t3.9/README.md), [T3.9 optimization](./propuesta/mvp/benchmarks/2026-09-22/t3.9-optimization/README.md)
 
-El [CI del merge `09ff1e2`](https://github.com/Khr0x/rulefare/actions/runs/35778045359) ejecutó los benchmarks y conservó los resultados como artefacto por SHA. Los benchmarks no fallan automáticamente por rendimiento ni comparan plataformas distintas; el reporte distingue mediciones y cumplimiento del presupuesto.
+CI for merge commit `09ff1e2` ran the benchmarks and saved artifacts by commit SHA. Review the reports for budget compliance. Benchmark measurements depend on the platform, and the CI workflow records them without enforcing performance thresholds. [CI run](https://github.com/Khr0x/rulefare/actions/runs/35778045359)
 
-## Estructura
+## Repository layout
 
 ```text
-cmd/rulefare/ CLI con subcomandos rules, serve y healthcheck
-internal/     plataforma F2: config (platform), servidor HTTP (httpapi) y PostgreSQL (postgres)
-migrations/   esquema SQL versionado, embebido en el binario
-scripts/      runner de benchmarks local/contenedor
-engine/       motor neutral en Go + CEL, sin I/O
-propuesta/    alcance, roadmap y arquitectura objetivo
-Dockerfile    imagen multi-etapa: builder Go + distroless
-compose.yaml  stack local app + PostgreSQL con healthchecks
-.github/      CI de GitHub Actions
+cmd/rulefare/ CLI with rules, serve, and healthcheck subcommands
+internal/     F2 platform configuration (platform), HTTP server (httpapi), and PostgreSQL (postgres)
+migrations/   Versioned SQL schema embedded in the binary
+scripts/      Local and container benchmark runner
+engine/       Domain-agnostic rules engine in Go and CEL, with no I/O
+propuesta/    Scope, roadmap, and target architecture
+Dockerfile    Multi-stage image with a Go build stage and a distroless runtime
+compose.yaml  Local app and PostgreSQL stack with health checks
+.github/      GitHub Actions CI
 ```
 
-## API Go
+## Go API
 
-La [guía del paquete `engine`](./engine/README.md) documenta compilación y evaluación, schema y reglas, outcomes, ranking, trace, errores tipados y códigos de validación. Incluye un ejemplo Go completo y enlaza los [límites de recursos](./engine/LIMITS.md).
+The `engine` package guide covers compilation and evaluation, schemas and rules, outcomes, ranking, decision traces, typed errors, and validation codes. It includes a complete Go example. [Package guide](./engine/README.md), [resource limits](./engine/LIMITS.md)
 
 ## CLI
 
-`--context` recibe un objeto con las variables del schema, sin un envoltorio `context`. La fecha `--at` es obligatoria y acepta RFC3339 con zona horaria y fracciones de segundo.
+`--context` accepts a JSON object whose top-level fields are the schema variables. `--at` is required and accepts RFC3339 timestamps with a time zone and optional fractional seconds.
 
-| Comando | stdout | stderr |
+| Command | stdout | stderr |
 |---|---|---|
-| `rules validate` | Reporte legible; con `--json`, `ValidationReport` con `issues` | Errores de uso, lectura o decodificación |
-| `rules evaluate` | `Result` JSON con outcome/trace, incluso ante `INVALID_INPUT`, `AMBIGUOUS_MATCH` o `LIMIT_EXCEEDED` | Reporte JSON si falla la compilación o el contexto; diagnóstico de recursos, ambigüedad, uso o I/O |
+| `rules validate` | Human-readable report or a `ValidationReport` with `issues` when using `--json` | Usage, file read, or decoding errors |
+| `rules evaluate` | JSON `Result` with outcome and trace, including `INVALID_INPUT`, `AMBIGUOUS_MATCH`, or `LIMIT_EXCEEDED` | JSON report for compilation or context validation failures. Diagnostics for resource limits, ambiguity, usage, or I/O errors |
 
-Los fallos previos a `Evaluate` no escriben un resultado en stdout. Los códigos de salida son `0` para éxito, incluyendo `NO_MATCH`; `1` para errores de archivos, JSON, compilación, evaluación o escritura; y `2` para uso incorrecto o fecha `--at` mal formada. `--help` y `-h` muestran ayuda tanto en la raíz como en los subcomandos.
+The CLI writes a result to stdout only once it reaches `Evaluate`. Exit code `0` means success, including `NO_MATCH`. Code `1` means a file, JSON, compilation, evaluation, or write error. Code `2` means incorrect usage or a malformed `--at` value. `--help` and `-h` work at the root and for subcommands.
 
-Cada archivo admite hasta **8 MiB**, incluidos espacios. Se exige un único objeto JSON no nulo; el decoder usa `DisallowUnknownFields` para campos de estructuras y `UseNumber` para preservar enteros. Las variables del contexto se validan contra el schema en el motor. Se rechazan documentos adicionales y texto residual. Los errores de decodificación no reproducen valores del archivo.
+Each file can contain up to **8 MiB**, including whitespace, and must contain a single non-null JSON object. The decoder uses `DisallowUnknownFields` for struct fields and `UseNumber` to preserve integers. The engine validates context variables against the schema. The CLI rejects extra JSON documents and trailing text. Decoding errors omit values from the file.
 
-Los comandos `rules` no requieren servicios externos ni inicializan infraestructura, ni leen variables `RULEFARE_*`.
+The `rules` commands run without external services or infrastructure setup and ignore `RULEFARE_*` environment variables.
 
 ### `rulefare serve`
 
-Inicia la plataforma (F2): abre el puerto, se conecta a PostgreSQL, aplica las [migraciones pendientes](./migrations/README.md) y empieza a aceptar peticiones. Si la base no responde o una migración falla, sale con `1` antes de servir. Por ahora solo expone salud; los endpoints de negocio llegan en T2.4.
+This command binds the HTTP port, connects to PostgreSQL, applies pending migrations, and then starts serving requests. A database connection or migration failure exits with code `1` before serving requests. The server currently exposes health endpoints. Business endpoints are planned for T2.4. [Database migrations](./migrations/README.md)
 
-| Ruta | Uso | Respuesta |
+| Route | Purpose | Response |
 |---|---|---|
-| `GET /healthz` | Liveness: el proceso responde. No consulta dependencias | `200 {"status":"ok"}` |
-| `GET /readyz` | Readiness: PostgreSQL responde y no hay migraciones pendientes, con límite de 2 s | `200` con `"status":"ready"` o `503` con `"status":"not_ready"`; `checks` indica `ok`/`fail` por dependencia. El motivo del fallo solo va al log |
+| `GET /healthz` | Liveness check for the process itself | `200 {"status":"ok"}` |
+| `GET /readyz` | Readiness check for PostgreSQL connectivity and pending migrations, with a 2-second timeout | `200` with `"status":"ready"` or `503` with `"status":"not_ready"`. `checks` reports `ok` or `fail` for each dependency. Failure details go to the log |
 
-Las sondas exitosas se registran en nivel `DEBUG` para no saturar los logs; un `/readyz` fallido, en `WARN`. Se configura solo por variables de entorno; valores inválidos detienen el arranque con código `1` y un log que nombra cada variable.
+Successful probes are logged at `DEBUG`. Failed `/readyz` requests are logged at `WARN`. The server takes its configuration from environment variables. Invalid values stop startup with exit code `1` and a log entry naming the affected variables.
 
-| Variable | Defecto | Uso |
+| Variable | Default | Purpose |
 |---|---|---|
-| `RULEFARE_HTTP_ADDR` | `127.0.0.1:8080` | Dirección `host:puerto`; en contenedores, `:8080` |
-| `RULEFARE_DATABASE_URL` | — (obligatoria) | Cadena de conexión PostgreSQL; nunca se escribe en logs |
-| `RULEFARE_SHUTDOWN_TIMEOUT` | `15s` | Tiempo máximo para terminar peticiones en curso tras SIGINT/SIGTERM |
+| `RULEFARE_HTTP_ADDR` | `127.0.0.1:8080` | `host:port` to bind. Containers use `:8080` |
+| `RULEFARE_DATABASE_URL` | Required | PostgreSQL connection string. Its value is omitted from logs |
+| `RULEFARE_SHUTDOWN_TIMEOUT` | `15s` | Time allowed for in-flight requests to finish after SIGINT or SIGTERM |
 
-Los logs son JSON en stderr. Cada petición produce una línea `request` con `request_id`, `trace_id`, método, ruta sin query string, estado, bytes y duración; nunca cabeceras ni cuerpos. `X-Request-ID` se conserva si el cliente envía uno simple (hasta 128 caracteres `[A-Za-z0-9._-]`) y se devuelve siempre en la respuesta. Un `traceparent` W3C válido hace que el `trace_id` sea el del llamador. Un pánico en un handler se registra con su stack y responde `500` `application/problem+json` con código `INTERNAL_ERROR`, sin exponer el detalle. Tras SIGINT o SIGTERM deja de aceptar conexiones, espera las peticiones en curso y sale con `0`; si vence el plazo, cierra las conexiones y sale con `1`.
+The server writes JSON logs to stderr. Each request produces a `request` record with `request_id`, `trace_id`, method, path, status, response bytes, and duration. The record omits query strings, headers, and bodies. The server preserves valid client-supplied `X-Request-ID` values of up to 128 characters matching `[A-Za-z0-9._-]` and always returns an ID in the response. A valid W3C `traceparent` supplies the caller's `trace_id`. A handler panic is logged with its stack trace and returns a generic `500` `application/problem+json` response with code `INTERNAL_ERROR`. On SIGINT or SIGTERM, the server stops accepting connections, waits for in-flight requests, and exits with `0`. If the shutdown timeout expires, it closes the connections and exits with `1`.
 
-### Stack local con Docker Compose
+### Local Docker Compose stack
 
-La imagen es multi-etapa: compila en `golang` y ejecuta en `distroless` sin shell. Compose espera a que PostgreSQL esté saludable, arranca `serve` (que aplica las migraciones) y marca la app saludable solo cuando `/readyz` devuelve `200`. Como la imagen no incluye `curl`, el healthcheck usa `rulefare healthcheck`.
+The multi-stage image compiles the binary in `golang` and runs it in a shell-free `distroless` image. Compose waits for PostgreSQL to become healthy, starts `serve` to apply migrations, and checks for an HTTP `200` from `/readyz` using `rulefare healthcheck`.
 
 ```sh
 docker compose up --build --wait
 curl -s http://127.0.0.1:8080/readyz
-docker compose down      # conserva el volumen de PostgreSQL
-docker compose down -v   # borra también los datos locales
+docker compose down      # Keep the PostgreSQL volume
+docker compose down -v   # Delete the PostgreSQL volume and its local data
 ```
 
-La app escucha en `127.0.0.1:8080` y PostgreSQL en `127.0.0.1:55432`; ambos puertos quedan en loopback. El stack usa credenciales locales `rulefare`/`rulefare`; para cambiarlas hay que editar ambos servicios de `compose.yaml` (usuario, contraseña y URI), o apuntar `RULEFARE_DATABASE_URL` a otra base. `compose.yaml` es un stack de desarrollo local, no un despliegue de producción.
+The local development stack binds the app to `127.0.0.1:8080` and PostgreSQL to `127.0.0.1:55432`. It uses `rulefare` as both username and password. To change the credentials, update the PostgreSQL service and the app's connection URI in `compose.yaml`. When running `serve` directly, set `RULEFARE_DATABASE_URL` to connect to a different database.
 
-Para trabajar contra esa base sin contenedor de app:
+To run the app directly against that database, use the binary built in the quick start.
 
 ```sh
 RULEFARE_DATABASE_URL='postgres://rulefare:rulefare@127.0.0.1:55432/rulefare?sslmode=disable' \
   ./bin/rulefare serve
 ```
 
-Las pruebas de integración usan `RULEFARE_TEST_DATABASE_URL` (formato `postgres://`) y crean un esquema aislado por prueba. Sin esa variable se omiten en local; con `CI` definida fallan, para que la CI no pueda pasar omitiéndolas:
+Integration tests use `RULEFARE_TEST_DATABASE_URL` in `postgres://` format and create an isolated schema per test. With the variable unset, local runs skip the integration tests and CI fails.
 
 ```sh
 RULEFARE_TEST_DATABASE_URL='postgres://rulefare:rulefare@127.0.0.1:55432/rulefare?sslmode=disable' go test ./...
 ```
 
-## Garantías y límites actuales
+## Guarantees and limits
 
-- `Compile` clona las entradas, valida la estructura y precompila CEL con límites de tamaño, nodos, anidamiento y recursión.
-- `Evaluate` no realiza I/O. `TestEvaluateConcurrent` comparte un `Program` entre 16 goroutines y verifica resultados/traces idénticos y aislamiento de outcomes, traces y errores retornados. Pasa con `-race` y `GOMAXPROCS` 1 y 4; la [suite de CI en `main`](https://github.com/Khr0x/rulefare/actions/runs/35778045359) también pasó.
-- Los contextos pueden compartirse para lectura, pero el consumidor no debe modificarlos mientras una evaluación los utiliza. Los resultados y errores devueltos son independientes y pueden modificarse.
-- `Evaluate` valida toda la entrada antes de filtrar reglas o ejecutar CEL. Una entrada inválida devuelve `*InvalidEvaluationError` con `Report` ordenado, estado `INVALID_INPUT`, ningún ganador y candidatos vacíos; nunca activa un fallback.
-- El outcome devuelto es una copia profunda: mutarlo no altera el programa ni evaluaciones posteriores.
-- Un error runtime ordinario de CEL aparece en el trace solo como `rule_id` y `status: "CONDITION_ERROR"`. Se omite `reason`: no se copia el mensaje interno, que puede contener valores del contexto.
-- [T3.9](./engine/LIMITS.md) limita coste CEL por condición/evaluación, patrones regex antes de ejecutarlos, strings, texto agregado, cardinalidad y precisión decimal. Agotar recursos devuelve `EvaluationLimitError`, status `LIMIT_EXCEEDED`, sin ganador ni trace parcial; no activa fallback. Son cotas de recursos, no un timeout duro.
-- La CLI limita cada documento JSON a 8 MiB antes de decodificarlo y conserva los enteros con `UseNumber`. Este límite de archivos complementa los límites runtime y por valor del motor; los hosts Go deben acotar su propia decodificación.
+- `Compile` clones the inputs, validates their structure, and precompiles CEL with limits on size, node count, nesting, and recursion.
+- `Evaluate` performs no I/O. `TestEvaluateConcurrent` shares a `Program` across 16 goroutines and checks for identical results and traces and for isolated outcomes, traces, and errors. It passes with `-race` and with `GOMAXPROCS` set to 1 and 4. [CI run on main](https://github.com/Khr0x/rulefare/actions/runs/35778045359)
+- Callers can share contexts for concurrent reads and must keep them read-only during evaluation. Each evaluation returns independent results and errors that callers can modify.
+- `Evaluate` validates the full input before filtering rules or running CEL. Invalid input returns `*InvalidEvaluationError` with a sorted `Report`, status `INVALID_INPUT`, and an empty candidate list. Evaluation stops before selecting a winner or invoking a fallback.
+- The returned outcome is a deep copy. Modifying it leaves the program and later evaluations intact.
+- For ordinary CEL runtime errors, the trace records `rule_id` and `status: "CONDITION_ERROR"`. The internal error text stays out of `reason` because it may contain context values.
+- T3.9 limits CEL cost per condition and per evaluation, regex patterns before execution, strings, aggregate text size, cardinality, and decimal precision. When a limit is reached, the engine returns `EvaluationLimitError` with status `LIMIT_EXCEEDED` and stops before returning a winner, a partial trace, or a fallback result. These limits bound resource consumption. [Resource limits](./engine/LIMITS.md)
+- The CLI caps each JSON document at 8 MiB before decoding and uses `UseNumber` to preserve integers. This file limit complements the engine's runtime and per-value limits. Go callers should set their own decoding limits.
 
-## Contrato de evaluación (T2.7)
+<a name="contrato-de-evaluación-t27"></a>
 
-- `Layer` debe coincidir exactamente con una capa compilada; vacío, espacios o una capa desconocida son errores. Una capa desconocida ya no devuelve `NO_MATCH`.
-- `EffectiveAt` es obligatorio, distinto de cero y dentro de los años 1–9999 en UTC. Se normaliza a UTC sin usar el reloj del sistema.
-- `Context` debe ser un mapa no nulo con **todas** las variables declaradas en `Schema`, incluso si una regla no las usa. Se rechazan variables ausentes, nulas o desconocidas; no se inventan valores por defecto.
-- `bool` y `string` exigen esos tipos Go exactos, sin conversiones desde texto o números.
-- `int` acepta enteros Go con y sin signo representables en `int64`, `json.Number` con literal entero decimal representable en `int64`, y `float64` integral dentro de ±(2^53−1). Se normaliza a `int64`. Se rechazan fracciones, NaN, infinito, desbordamientos, strings numéricos y `float32`.
-- Para conservar enteros grandes al leer JSON, usar `json.Decoder.UseNumber()`. Con `json.Number`, fracciones y notación exponencial se rechazan; no se redondean.
-- `timestamp` acepta `time.Time` o texto RFC3339 con zona y fracciones de segundo. Debe ser distinto de cero y estar dentro de los años 1–9999 en UTC; se normaliza a `time.Time` UTC.
-- La normalización crea un mapa nuevo; no modifica la entrada. El reporte usa códigos `REQUIRED`, `SCHEMA_MISMATCH` e `INVALID_RANGE`, rutas JSON y mensajes sin valores del contexto.
+## Evaluation contract (T2.7)
 
-`NO_MATCH` queda reservado para una entrada válida sin reglas aplicables. Errores ordinarios de una expresión CEL sobre una entrada válida siguen produciendo `CONDITION_ERROR`, sin texto interno en `reason`; la regla se descarta y otra regla válida puede ganar. Una entrada inválida sigue fallando antes de CEL, sin fallback.
+- `Layer` must exactly match a compiled layer. Empty, whitespace-only, and unknown layers produce validation errors.
+- `EffectiveAt` is required and must be a non-zero timestamp within UTC years 1–9999. The engine normalizes it to UTC using the supplied value.
+- `Context` must be a non-null map containing **all** variables declared in `Schema`, including variables that none of the rules use. The engine rejects missing, null, and unknown variables.
+- `bool` and `string` require the exact Go types. The engine rejects values that would require conversion from strings or numbers.
+- `int` accepts signed and unsigned Go integers that fit in `int64`, `json.Number` values written as base-10 integer literals that fit in `int64`, and integral `float64` values within ±(2^53−1). All accepted values normalize to `int64`. The engine rejects fractions, NaN, infinities, overflow, numeric strings, and `float32` values.
+- Use `json.Decoder.UseNumber()` to preserve large integers when decoding JSON. For `json.Number`, the engine rejects fractions and exponential notation.
+- `timestamp` accepts a `time.Time` or an RFC3339 string with a time zone and optional fractional seconds. It must be non-zero and within UTC years 1–9999. The engine normalizes it to `time.Time` in UTC.
+- Normalization creates a new map. The validation report uses codes such as `REQUIRED`, `SCHEMA_MISMATCH`, and `INVALID_RANGE`, plus JSON paths and messages that omit context values.
 
-## Documentación canónica
+`NO_MATCH` means a valid evaluation had no applicable rules. An ordinary CEL expression error on valid input produces `CONDITION_ERROR` without internal error text in `reason`. The evaluator discards that rule and allows another valid rule to win. Invalid input stops evaluation before CEL runs or a fallback can apply.
 
-Cuando dos documentos discrepen, prevalece este orden:
+## Canonical documentation
 
-1. [Alcance v1](./propuesta/mvp/travel_commission_engine_alcance_v1.md): qué entra en cada versión.
-2. [Roadmap del MVP](./propuesta/mvp/roadmap.md): orden, dependencias y estado de entrega.
-3. [Plan de implementación de F1](./propuesta/mvp/f1_motor_reglas_plan_implementacion.md): trabajo técnico del motor.
-4. [Jerarquía y resolución](./propuesta/mvp/travel_commission_engine_jerarquia_reglas.md): semántica de selección.
+If the documents disagree, use this order of precedence.
 
-Los documentos en `propuesta/otras-fases/` describen arquitectura objetivo y opciones futuras; no son compromisos del MVP.
+1. Use the v1 scope to check what each release includes. [v1 scope](./propuesta/mvp/travel_commission_engine_alcance_v1.md)
+2. Use the roadmap for delivery order, dependencies, and status. [MVP roadmap](./propuesta/mvp/roadmap.md)
+3. Use the F1 implementation plan for engine internals and verification. [F1 implementation plan](./propuesta/mvp/f1_motor_reglas_plan_implementacion.md)
+4. Use the rule hierarchy for selection semantics. [Rule hierarchy and resolution](./propuesta/mvp/travel_commission_engine_jerarquia_reglas.md)
 
-La verificación técnica de F1 registra dependencias, pruebas de aceptación y resultados del escaneo de vulnerabilidades. GitHub Actions conserva las ejecuciones y sus artefactos por commit. [Verificación de F1](./propuesta/mvp/verificacion/2026-09-22/README.md), [GitHub Actions](https://github.com/Khr0x/rulefare/actions)
+The documents under `propuesta/otras-fases/` cover target architecture and future options beyond the MVP scope.
+
+The F1 technical verification records dependencies, acceptance tests, and vulnerability scan results. GitHub Actions records CI runs and artifacts by commit. [F1 technical verification](./propuesta/mvp/verificacion/2026-09-22/README.md), [GitHub Actions](https://github.com/Khr0x/rulefare/actions)
