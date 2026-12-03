@@ -148,7 +148,7 @@ docker compose down      # conserva el volumen de PostgreSQL
 docker compose down -v   # borra también los datos locales
 ```
 
-La app escucha en `127.0.0.1:8080` y PostgreSQL en `127.0.0.1:55432`; ambos puertos quedan en loopback. `POSTGRES_USER`, `POSTGRES_PASSWORD` y `POSTGRES_DB` se pueden sobrescribir por entorno. `compose.yaml` es un stack de desarrollo local, no un despliegue de producción.
+La app escucha en `127.0.0.1:8080` y PostgreSQL en `127.0.0.1:55432`; ambos puertos quedan en loopback. El stack usa credenciales locales `rulefare`/`rulefare`; para cambiarlas hay que editar ambos servicios de `compose.yaml` (usuario, contraseña y URI), o apuntar `RULEFARE_DATABASE_URL` a otra base. `compose.yaml` es un stack de desarrollo local, no un despliegue de producción.
 
 Para trabajar contra esa base sin contenedor de app:
 
