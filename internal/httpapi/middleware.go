@@ -182,6 +182,12 @@ type recorder struct {
 }
 
 func (r *recorder) WriteHeader(status int) {
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		// 1xx responses other than 101 are provisional: a final status and
+		// body may still follow. Do not mark the response as started.
+		r.ResponseWriter.WriteHeader(status)
+		return
+	}
 	if !r.wroteHeader {
 		r.status, r.wroteHeader = status, true
 	}
@@ -198,19 +204,31 @@ func (r *recorder) Write(b []byte) (int, error) {
 }
 
 // FlushError records the implicit 200 that a flush can send before the first
-// Write. http.ResponseController calls this method when available.
+// Write. http.ResponseController calls this method when available. The writer
+// may set the 200 and still return a write error, so it is marked before the
+// flush is attempted when the underlying writer supports flushing.
 func (r *recorder) FlushError() error {
-	if err := http.NewResponseController(r.ResponseWriter).Flush(); err != nil {
-		return err
-	}
-	if !r.wroteHeader {
+	if !r.wroteHeader && canFlush(r.ResponseWriter) {
 		r.status, r.wroteHeader = http.StatusOK, true
 	}
-	return nil
+	return http.NewResponseController(r.ResponseWriter).Flush()
 }
 
 func (r *recorder) Flush() {
 	_ = r.FlushError()
+}
+
+func canFlush(w http.ResponseWriter) bool {
+	if _, ok := w.(interface{ FlushError() error }); ok {
+		return true
+	}
+	if _, ok := w.(http.Flusher); ok {
+		return true
+	}
+	if unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
+		return canFlush(unwrapper.Unwrap())
+	}
+	return false
 }
 
 // Unwrap lets http.ResponseController reach the underlying writer.

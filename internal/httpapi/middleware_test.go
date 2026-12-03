@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -278,6 +279,69 @@ func TestObserveAbortsPanicAfterFlush(t *testing.T) {
 		t.Fatalf("panic log = %v", panicEntry)
 	}
 	entry := accessLog(t, lines)
+	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
+		entry["failure"] != "panic" || entry["aborted"] != true {
+		t.Fatalf("access log = %v", entry)
+	}
+}
+
+func TestRecorderTreatsEarlyHintsAsProvisional(t *testing.T) {
+	rec := &recorder{ResponseWriter: httptest.NewRecorder()}
+	rec.WriteHeader(http.StatusEarlyHints)
+	if rec.wroteHeader || rec.status != 0 {
+		t.Fatalf("103 marked the final response: status %d, wroteHeader %v", rec.status, rec.wroteHeader)
+	}
+	rec.WriteHeader(http.StatusOK)
+	if !rec.wroteHeader || rec.status != http.StatusOK {
+		t.Fatalf("final status = %d, wroteHeader %v", rec.status, rec.wroteHeader)
+	}
+
+	switching := &recorder{ResponseWriter: httptest.NewRecorder()}
+	switching.WriteHeader(http.StatusSwitchingProtocols)
+	if !switching.wroteHeader || switching.status != http.StatusSwitchingProtocols {
+		t.Fatalf("101 must be final: status %d, wroteHeader %v", switching.status, switching.wroteHeader)
+	}
+}
+
+func TestObserveEarlyHintsThenPanic(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		panic("early")
+	})
+	_, lines := do(t, h, httptest.NewRequest("GET", "/", nil))
+	entry := accessLog(t, lines)
+	if entry["status"] != 500.0 || entry["level"] != "ERROR" || entry["failure"] != "panic" {
+		t.Fatalf("access log = %v", entry)
+	}
+	if _, ok := entry["aborted"]; ok {
+		t.Fatal("a provisional 1xx must not abort the final response")
+	}
+}
+
+type failingFlushWriter struct {
+	http.ResponseWriter
+}
+
+func (failingFlushWriter) FlushError() error { return errors.New("flush failed") }
+
+func TestObserveAbortsPanicAfterFailedFlush(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).Flush()
+		panic("late")
+	})
+	var logs bytes.Buffer
+	rec := httptest.NewRecorder()
+	func() {
+		defer func() {
+			if got := recover(); got != http.ErrAbortHandler {
+				t.Fatalf("recovered %v, want http.ErrAbortHandler", got)
+			}
+		}()
+		observe(slog.New(slog.NewJSONHandler(&logs, nil)), h).
+			ServeHTTP(failingFlushWriter{rec}, httptest.NewRequest("GET", "/", nil))
+		t.Fatal("handler panic did not abort after a failed flush")
+	}()
+	entry := accessLog(t, decodeLogs(t, logs.String()))
 	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
 		entry["failure"] != "panic" || entry["aborted"] != true {
 		t.Fatalf("access log = %v", entry)
