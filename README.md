@@ -134,7 +134,7 @@ The `rules` commands run without external services or infrastructure setup and i
 
 This command binds the HTTP port, connects to PostgreSQL, applies pending migrations, and then starts serving requests. A database connection or migration failure exits with code `1` before serving requests. [Database migrations](./migrations/README.md)
 
-Every `/v1` route requires `Authorization: Bearer <api_key>`. The organization always comes from the key: an `organization_id` in the body, path, or query is ignored, and its presence is logged without the value. Missing, malformed, unknown, and revoked keys receive the same `401 application/problem+json`. Another organization's resource receives `404`, never `403`, so the API does not disclose that it exists. Create the first key with the bootstrap CLI.
+Every `/v1` route requires `Authorization: Bearer <api_key>`. The organization always comes from the key: an `organization_id` in the query or in a `PATCH /v1/organization` body is ignored, and its presence is logged without the value. Path IDs identify the addressed resource. Missing, malformed, unknown, and revoked keys receive the same `401 application/problem+json`. Another organization's resource receives `404`, never `403`, so the API does not disclose that it exists. Create the first key with the bootstrap CLI.
 
 | Route | Purpose | Response |
 |---|---|---|

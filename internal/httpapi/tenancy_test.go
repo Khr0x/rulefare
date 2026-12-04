@@ -170,6 +170,30 @@ func TestGetOrganizationUsesAuthenticatedOrg(t *testing.T) {
 	}
 }
 
+func TestGetOrganizationLogsMalformedOrganizationIDQuery(t *testing.T) {
+	const orgA tenancy.OrgID = "org-a"
+	store := &fakeTenancyStore{
+		authenticate: func(_ context.Context, _ string) (tenancy.OrgID, error) { return orgA, nil },
+		getOrganization: func(context.Context, tenancy.OrgID) (tenancy.Organization, error) {
+			return tenancy.Organization{ID: orgA, Name: "Horizonte Demo", Currency: "MXN"}, nil
+		},
+	}
+	handler, logs := testTenancyHandler(t, store)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/organization", nil)
+	req.URL.RawQuery = "organization_id=%ZZ" // URL.Query would drop this pair.
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), "ignoring organization_id from request query") {
+		t.Fatalf("malformed query organization_id was not logged: %s", logs.String())
+	}
+}
+
 func TestUpdateOrganization(t *testing.T) {
 	const orgA tenancy.OrgID = "org-a"
 	const orgB = "org-b"
@@ -227,6 +251,7 @@ func TestUpdateOrganizationValidation(t *testing.T) {
 		{name: "extra JSON document", body: `{"name":"A"} {"name":"B"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "null body", body: `null`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "invalid UTF-8", body: "{\"name\":\"Agencia\xff\"}", wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "NUL overridden by duplicate key", body: `{"name":"A\u0000","name":"B"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "wrong content type", body: `{"name":"A"}`, contentType: "text/plain", wantStatus: http.StatusUnsupportedMediaType, wantCode: "UNSUPPORTED_MEDIA_TYPE"},
 	}
 	for _, tc := range cases {

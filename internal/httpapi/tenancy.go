@@ -9,6 +9,8 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -77,11 +79,27 @@ func tenancyRoutes(store TenancyStore) http.Handler {
 // value is ignored and never logged.
 func logIgnoredOrganizationID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Has("organization_id") {
+		if hasOrganizationIDQuery(r.URL.RawQuery) {
 			Logger(r.Context()).Warn("ignoring organization_id from request query")
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// hasOrganizationIDQuery inspects raw pairs because URL.Query drops a
+// parameter whose value cannot be decoded. Detection must not depend on the
+// value's encoding.
+func hasOrganizationIDQuery(rawQuery string) bool {
+	for _, pair := range strings.Split(rawQuery, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		if key == "organization_id" {
+			return true
+		}
+		if decoded, err := url.QueryUnescape(key); err == nil && decoded == "organization_id" {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *tenancyHandlers) getOrganization(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +266,14 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 			"invalid JSON body", requestID)
 		return false
 	}
+	// Walk every string before decoding. encoding/json silently keeps the last
+	// value of a duplicate key, so a NUL in an overwritten value would
+	// otherwise reach PostgreSQL as a 500.
+	if containsNULString(data) {
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"invalid JSON body", requestID)
+		return false
+	}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -263,6 +289,19 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	return true
+}
+
+func containsNULString(data []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false // The real decoder reports malformed JSON.
+		}
+		if value, ok := token.(string); ok && strings.IndexByte(value, 0) >= 0 {
+			return true
+		}
+	}
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, body any) {
