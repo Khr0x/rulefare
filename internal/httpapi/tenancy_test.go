@@ -376,6 +376,50 @@ func TestUpdateOrganizationLogsOrganizationIDWithInvalidBody(t *testing.T) {
 	}
 }
 
+func TestUpdateOrganizationLogsEscapedOrganizationID(t *testing.T) {
+	const orgA tenancy.OrgID = "org-a"
+	store := &fakeTenancyStore{
+		authenticate: func(_ context.Context, _ string) (tenancy.OrgID, error) { return orgA, nil },
+		updateOrganization: func(_ context.Context, _ tenancy.OrgID, update tenancy.OrganizationUpdate) (tenancy.Organization, error) {
+			return tenancy.Organization{ID: orgA, Name: *update.Name, Currency: "MXN"}, nil
+		},
+	}
+	handler, logs := testTenancyHandler(t, store)
+
+	rec, _ := doTenancyRequest(t, handler, testToken, http.MethodPatch, "/v1/organization",
+		`{"name":"Agencia","organization\u005fid":"otra-org"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), "ignoring organization_id from request body") {
+		t.Fatalf("escaped organization_id was not logged: %s", logs.String())
+	}
+	if strings.Contains(logs.String(), "otra-org") {
+		t.Fatalf("logs leak the organization_id value: %s", logs.String())
+	}
+}
+
+func TestUpdateOrganizationDoesNotLogNestedOrganizationID(t *testing.T) {
+	const orgA tenancy.OrgID = "org-a"
+	store := &fakeTenancyStore{
+		authenticate: func(_ context.Context, _ string) (tenancy.OrgID, error) { return orgA, nil },
+		updateOrganization: func(context.Context, tenancy.OrgID, tenancy.OrganizationUpdate) (tenancy.Organization, error) {
+			t.Fatal("invalid body reached the store")
+			return tenancy.Organization{}, nil
+		},
+	}
+	handler, logs := testTenancyHandler(t, store)
+
+	rec, _ := doTenancyRequest(t, handler, testToken, http.MethodPatch, "/v1/organization",
+		`{"name":["x","organization_id"]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(logs.String(), "ignoring organization_id from request body") {
+		t.Fatalf("array value produced a false organization_id warning: %s", logs.String())
+	}
+}
+
 func TestUpdateOrganizationAcceptsQuotedCharsetAndSurrogatePair(t *testing.T) {
 	const orgA tenancy.OrgID = "org-a"
 	store := &fakeTenancyStore{

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -353,6 +354,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) ([]byte, bool) 
 // is still rejected by the strict decoder.
 func hasTopLevelKey(data []byte, name string) bool {
 	depth := 0
+	arrayDepth := 0
 	inString := false
 	escaped := false
 	expectingKey := false
@@ -368,28 +370,36 @@ func hasTopLevelKey(data []byte, name string) bool {
 				escaped = true
 			case '"':
 				inString = false
-				if depth == 1 && expectingKey && asciiEqualFold(string(data[keyStart:i]), name) {
-					return true
+				if depth == 1 && arrayDepth == 0 && expectingKey {
+					if key, err := strconv.Unquote(string(data[keyStart : i+1])); err == nil && asciiEqualFold(key, name) {
+						return true
+					}
+					expectingKey = false
 				}
-				expectingKey = false
 			}
 			continue
 		}
 		switch c {
 		case '"':
 			inString = true
-			keyStart = i + 1
+			keyStart = i
 		case '{':
 			depth++
-			if depth == 1 {
+			if depth == 1 && arrayDepth == 0 {
 				expectingKey = true
 			}
 		case '}':
 			if depth > 0 {
 				depth--
 			}
+		case '[':
+			arrayDepth++
+		case ']':
+			if arrayDepth > 0 {
+				arrayDepth--
+			}
 		case ',':
-			if depth == 1 {
+			if depth == 1 && arrayDepth == 0 {
 				expectingKey = true
 			}
 		}
