@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -278,23 +277,10 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 			"Unsupported Media Type", "Content-Type must be a single application/json value", requestID)
 		return false
 	}
-	if hasExtendedContentTypeParam(contentTypes[0]) {
-		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
-			"Unsupported Media Type", "Content-Type must not use extended parameters", requestID)
-		return false
-	}
-	mediaType, params, err := mime.ParseMediaType(contentTypes[0])
-	if err != nil || mediaType != "application/json" {
+	if !validContentType(contentTypes[0]) {
 		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
 			"Unsupported Media Type", "Content-Type must be application/json", requestID)
 		return false
-	}
-	for name, value := range params {
-		if name != "charset" || !strings.EqualFold(value, "utf-8") {
-			writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
-				"Unsupported Media Type", "Content-Type must not declare conflicting parameters", requestID)
-			return false
-		}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
@@ -426,15 +412,16 @@ func containsNULString(data []byte) (bool, error) {
 	}
 }
 
-func hasExtendedContentTypeParam(contentType string) bool {
-	parts := strings.Split(contentType, ";")
-	for _, part := range parts[1:] {
-		name, _, _ := strings.Cut(strings.TrimSpace(part), "=")
-		if strings.HasSuffix(name, "*") {
-			return true
-		}
+// validContentType is an allowlist instead of a MIME parser: extended
+// parameters (charset*, continuations) can normalize into an accepted value.
+func validContentType(value string) bool {
+	normalized := strings.ToLower(strings.Join(strings.Fields(value), ""))
+	switch normalized {
+	case "application/json", "application/json;charset=utf-8", `application/json;charset="utf-8"`:
+		return true
+	default:
+		return false
 	}
-	return false
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, body any) {
