@@ -293,6 +293,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 
 func containsNULString(data []byte) bool {
 	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber() // Keep scanning past numbers outside float64 range.
 	for {
 		token, err := decoder.Token()
 		if err != nil {

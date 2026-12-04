@@ -252,6 +252,7 @@ func TestUpdateOrganizationValidation(t *testing.T) {
 		{name: "null body", body: `null`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "invalid UTF-8", body: "{\"name\":\"Agencia\xff\"}", wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "NUL overridden by duplicate key", body: `{"name":"A\u0000","name":"B"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "NUL after huge number", body: `{"organization_id":[1e400,"\u0000"],"name":"Nombre nuevo"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "wrong content type", body: `{"name":"A"}`, contentType: "text/plain", wantStatus: http.StatusUnsupportedMediaType, wantCode: "UNSUPPORTED_MEDIA_TYPE"},
 	}
 	for _, tc := range cases {
