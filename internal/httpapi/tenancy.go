@@ -124,13 +124,13 @@ func (h *tenancyHandlers) updateOrganization(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if len(body.OrganizationID) != 0 {
+		// Never log the value: it is untrusted input and may be personal data.
+		Logger(r.Context()).Warn("ignoring organization_id from request body")
 		if bytes.Equal(bytes.TrimSpace(body.OrganizationID), []byte("null")) {
 			writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 				"organization_id must not be null", RequestID(r.Context()))
 			return
 		}
-		// Never log the value: it is untrusted input and may be personal data.
-		Logger(r.Context()).Warn("ignoring organization_id from request body")
 	}
 	name, err := optionalString(body.Name)
 	if err != nil {
