@@ -154,6 +154,34 @@ func TestUnmarshalJSONLargeRejectionsUseBoundedMemory(t *testing.T) {
 	}
 }
 
+func TestUnmarshalJSONSemanticRejectionsUseBoundedMemory(t *testing.T) {
+	for _, body := range []string{
+		`{"amount":"1.00","currency":"ZZZ"}`,
+		`{"amount":"1.234","currency":"MXN"}`,
+		`{"amount":"92233720368547758.08","currency":"MXN"}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			var m Money
+			if err := m.UnmarshalJSON([]byte(body)); err == nil {
+				t.Fatal("accepted invalid money")
+			}
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			const runs = 5
+			for i := 0; i < runs; i++ {
+				if err := m.UnmarshalJSON([]byte(body)); err == nil {
+					t.Fatal("accepted invalid money")
+				}
+			}
+			runtime.ReadMemStats(&after)
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4<<10 {
+				t.Fatalf("allocated %d bytes for %d semantic rejections; want <= 4 KiB", allocated, runs)
+			}
+		})
+	}
+}
+
 func TestUnmarshalJSONRejectsMalformedStructure(t *testing.T) {
 	for _, body := range []string{
 		`{"amount":"1.00" "currency":"MXN"}`,

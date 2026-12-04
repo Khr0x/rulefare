@@ -173,6 +173,16 @@ var currencies = map[string]int{
 	"ZWG": 2,
 }
 
+// currencyExponents is the byte-keyed form used by the JSON parser to reject
+// an unknown code without allocating a string.
+var currencyExponents = func() map[[3]byte]int {
+	exponents := make(map[[3]byte]int, len(currencies))
+	for code, exponent := range currencies {
+		exponents[[3]byte{code[0], code[1], code[2]}] = exponent
+	}
+	return exponents
+}()
+
 // Exponent returns the number of decimal digits in currency's minor unit.
 // It reports false for codes outside the supported ISO 4217 table.
 func Exponent(currency string) (int, bool) {

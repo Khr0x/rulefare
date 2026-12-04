@@ -6,6 +6,7 @@ package money
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -191,7 +192,12 @@ func Parse(amount, currency string) (Money, error) {
 }
 
 func parseAmount(amount string, exponent int) (int64, error) {
-	if amount == "" || len(amount) > maxAmountLength {
+	return parseAmountBytes([]byte(amount), exponent)
+}
+
+// parseAmountBytes is the allocation-free form used by the JSON decoder.
+func parseAmountBytes(amount []byte, exponent int) (int64, error) {
+	if len(amount) == 0 || len(amount) > maxAmountLength {
 		return 0, fmt.Errorf("%w: malformed decimal", ErrInvalidAmount)
 	}
 	negative := false
@@ -202,35 +208,67 @@ func parseAmount(amount string, exponent int) (int64, error) {
 	case '+':
 		amount = amount[1:]
 	}
-	integer, fraction, hasFraction := strings.Cut(amount, ".")
-	if integer == "" || (hasFraction && fraction == "") {
+	if len(amount) == 0 {
 		return 0, fmt.Errorf("%w: malformed decimal", ErrInvalidAmount)
 	}
-	if len(fraction) > exponent {
+
+	digitsBefore, digitsAfter := 0, 0
+	point := false
+	for _, c := range amount {
+		switch {
+		case c == '.':
+			if point || digitsBefore == 0 {
+				return 0, fmt.Errorf("%w: malformed decimal", ErrInvalidAmount)
+			}
+			point = true
+		case c >= '0' && c <= '9':
+			if point {
+				digitsAfter++
+			} else {
+				digitsBefore++
+			}
+		default:
+			return 0, fmt.Errorf("%w: malformed decimal", ErrInvalidAmount)
+		}
+	}
+	if digitsBefore == 0 || (point && digitsAfter == 0) {
+		return 0, fmt.Errorf("%w: malformed decimal", ErrInvalidAmount)
+	}
+	if digitsAfter > exponent {
 		return 0, fmt.Errorf("%w: too many decimal places", ErrInvalidAmount)
 	}
-	for i := 0; i < len(integer); i++ {
-		if integer[i] < '0' || integer[i] > '9' {
-			return 0, fmt.Errorf("%w: malformed decimal", ErrInvalidAmount)
+
+	var magnitude uint64
+	for _, c := range amount {
+		if c == '.' {
+			continue
 		}
-	}
-	for i := 0; i < len(fraction); i++ {
-		if fraction[i] < '0' || fraction[i] > '9' {
-			return 0, fmt.Errorf("%w: malformed decimal", ErrInvalidAmount)
+		digit := uint64(c - '0')
+		if magnitude > (math.MaxUint64-digit)/10 {
+			return 0, fmt.Errorf("%w: decimal outside int64", ErrOverflow)
 		}
+		magnitude = magnitude*10 + digit
 	}
-	digits := strings.TrimLeft(integer+fraction+strings.Repeat("0", exponent-len(fraction)), "0")
-	if digits == "" {
-		return 0, nil
+	for i := digitsAfter; i < exponent; i++ {
+		if magnitude > math.MaxUint64/10 {
+			return 0, fmt.Errorf("%w: decimal outside int64", ErrOverflow)
+		}
+		magnitude *= 10
 	}
+
 	if negative {
-		digits = "-" + digits
+		if magnitude > uint64(math.MaxInt64)+1 {
+			return 0, fmt.Errorf("%w: decimal outside int64", ErrOverflow)
+		}
+		if magnitude == uint64(math.MaxInt64)+1 {
+			return math.MinInt64, nil
+		}
+		return -int64(magnitude), nil
 	}
-	minor, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil {
+	if magnitude > uint64(math.MaxInt64) {
 		return 0, fmt.Errorf("%w: decimal outside int64", ErrOverflow)
 	}
-	return minor, nil
+	return int64(magnitude), nil
 }
 
 // String returns the decimal amount followed by the currency, for example
