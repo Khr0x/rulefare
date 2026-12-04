@@ -59,8 +59,15 @@ func (m Money) Validate() error {
 	return nil
 }
 
-// Add returns m + other. Mixed currencies and int64 overflow are errors.
+// Add returns m + other. Unsupported currencies, mixed currencies and int64
+// overflow are errors.
 func (m Money) Add(other Money) (Money, error) {
+	if err := m.Validate(); err != nil {
+		return Money{}, err
+	}
+	if err := other.Validate(); err != nil {
+		return Money{}, err
+	}
 	if m.Currency != other.Currency {
 		return Money{}, fmt.Errorf("%w: %s and %s", ErrCurrencyMismatch, m.Currency, other.Currency)
 	}
@@ -71,8 +78,15 @@ func (m Money) Add(other Money) (Money, error) {
 	return Money{Minor: sum, Currency: m.Currency}, nil
 }
 
-// Sub returns m - other. Mixed currencies and int64 overflow are errors.
+// Sub returns m - other. Unsupported currencies, mixed currencies and int64
+// overflow are errors.
 func (m Money) Sub(other Money) (Money, error) {
+	if err := m.Validate(); err != nil {
+		return Money{}, err
+	}
+	if err := other.Validate(); err != nil {
+		return Money{}, err
+	}
 	if m.Currency != other.Currency {
 		return Money{}, fmt.Errorf("%w: %s and %s", ErrCurrencyMismatch, m.Currency, other.Currency)
 	}
@@ -87,6 +101,9 @@ func (m Money) Sub(other Money) (Money, error) {
 // result to the nearest minor unit. Rates may carry more than nine decimal
 // places. Decimal exponents and fractions are rejected to keep parsing bounded.
 func (m Money) MulRate(rate string, mode RoundingMode) (Money, error) {
+	if err := m.Validate(); err != nil {
+		return Money{}, err
+	}
 	if mode != HalfUp {
 		return Money{}, fmt.Errorf("%w: %d", ErrUnsupportedRounding, mode)
 	}

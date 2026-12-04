@@ -6,22 +6,44 @@ import (
 	"testing"
 )
 
+type parseSeed struct {
+	amount   string
+	currency string
+	minor    int64
+}
+
+// validParseSeeds are known inputs that must keep parsing successfully. A
+// fuzz target that silently accepts every rejection would fail while the seeds
+// are checked, before mutation starts.
+var validParseSeeds = []parseSeed{
+	{amount: "60.00", currency: "MXN", minor: 6000},
+	{amount: "8000.00", currency: "MXN", minor: 800000},
+	{amount: "-0.01", currency: "USD", minor: -1},
+	{amount: "1000", currency: "JPY", minor: 1000},
+	{amount: "7.123", currency: "KWD", minor: 7123},
+	{amount: "0.6000", currency: "UYW", minor: 6000},
+}
+
 func FuzzMoneyParse(f *testing.F) {
+	for _, seed := range validParseSeeds {
+		m, err := Parse(seed.amount, seed.currency)
+		if err != nil || m.Minor != seed.minor || m.Currency != seed.currency {
+			f.Fatalf("Parse(%q, %q) = %+v, %v; want %d %s",
+				seed.amount, seed.currency, m, err, seed.minor, seed.currency)
+		}
+		f.Add(seed.amount, seed.currency)
+	}
 	for _, seed := range []struct {
 		amount   string
 		currency string
 	}{
-		{"60.00", "MXN"},
-		{"8000.00", "MXN"},
-		{"-0.01", "USD"},
-		{"1000", "JPY"},
-		{"7.123", "KWD"},
-		{"1.234", "MXN"},
-		{"", "MXN"},
-		{"1.00", "ABC"},
+		{amount: "1.234", currency: "MXN"},
+		{amount: "", currency: "MXN"},
+		{amount: "1.00", currency: "ABC"},
 	} {
 		f.Add(seed.amount, seed.currency)
 	}
+
 	f.Fuzz(func(t *testing.T, amount, currency string) {
 		m, err := Parse(amount, currency)
 		if err != nil {
@@ -47,22 +69,44 @@ func FuzzMoneyParse(f *testing.F) {
 	})
 }
 
+type rateSeed struct {
+	minor int64
+	rate  string
+	want  int64
+}
+
+// validRateSeeds are known calculations that must keep succeeding with the
+// expected HALF_UP result, so an always-error MulRate cannot pass the fuzz
+// target silently.
+var validRateSeeds = []rateSeed{
+	{minor: 800000, rate: "0.07", want: 56000},
+	{minor: -5, rate: "0.1", want: -1},
+	{minor: 25, rate: "0.1", want: 3},
+	{minor: 1, rate: "0.00000000001", want: 0},
+	{minor: 0, rate: "0", want: 0},
+	{minor: math.MaxInt64, rate: "1", want: math.MaxInt64},
+}
+
 func FuzzMulRate(f *testing.F) {
+	for _, seed := range validRateSeeds {
+		got, err := (Money{Minor: seed.minor, Currency: "MXN"}).MulRate(seed.rate, HalfUp)
+		if err != nil || got.Minor != seed.want || got.Currency != "MXN" {
+			f.Fatalf("MulRate(%d, %q) = %+v, %v; want %d MXN",
+				seed.minor, seed.rate, got, err, seed.want)
+		}
+		f.Add(seed.minor, seed.rate)
+	}
 	for _, seed := range []struct {
 		minor int64
 		rate  string
 	}{
-		{800000, "0.07"},
-		{-5, "0.1"},
-		{25, "0.1"},
-		{1, "0.00000000001"},
-		{math.MaxInt64, "2"},
-		{0, "0"},
-		{1, "1/2"},
-		{1, ""},
+		{minor: math.MaxInt64, rate: "2"},
+		{minor: 1, rate: "1/2"},
+		{minor: 1, rate: ""},
 	} {
 		f.Add(seed.minor, seed.rate)
 	}
+
 	f.Fuzz(func(t *testing.T, minor int64, rate string) {
 		m := Money{Minor: minor, Currency: "MXN"}
 		got, err := m.MulRate(rate, HalfUp)

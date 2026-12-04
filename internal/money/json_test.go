@@ -61,9 +61,17 @@ func TestUnmarshalJSON(t *testing.T) {
 		{name: "missing currency", body: `{"amount":"60.00"}`, wantErr: ErrInvalidAmount},
 		{name: "unknown currency", body: `{"amount":"60.00","currency":"ABC"}`, wantErr: ErrUnknownCurrency},
 		{name: "extra decimals", body: `{"amount":"1.230","currency":"USD"}`, wantErr: ErrInvalidAmount},
+		{name: "duplicate amount", body: `{"amount":"100.00","amount":"1.00","currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "duplicate currency", body: `{"amount":"1.00","currency":"MXN","currency":"USD"}`, wantErr: ErrInvalidAmount},
+		{name: "escaped duplicate amount", body: `{"amount":"1.00","am\u006funt":"2.00","currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "unknown field", body: `{"amount":"1.00","currency":"MXN","extra":1}`, wantErr: ErrInvalidAmount},
+		{name: "array instead of object", body: `[]`, wantErr: ErrInvalidAmount},
+		{name: "null object", body: `null`, wantErr: ErrInvalidAmount},
+		{name: "object amount", body: `{"amount":{},"currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		// encoding/json rejects malformed input before calling UnmarshalJSON,
 		// so the sentinel does not survive this path.
 		{name: "malformed JSON", body: `{"amount":`, anyErr: true},
+		{name: "trailing JSON", body: `{"amount":"1.00","currency":"MXN"} {}`, anyErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

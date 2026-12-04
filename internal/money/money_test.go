@@ -189,6 +189,57 @@ func TestMulRate(t *testing.T) {
 	}
 }
 
+func TestOperationsRejectInvalidCurrency(t *testing.T) {
+	tests := []struct {
+		name string
+		op   func() (Money, error)
+	}{
+		{
+			name: "add invalid currency",
+			op: func() (Money, error) {
+				return (Money{Minor: 1, Currency: "ZZZ"}).Add(Money{Minor: 1, Currency: "ZZZ"})
+			},
+		},
+		{
+			name: "add empty currency",
+			op: func() (Money, error) {
+				return (Money{Minor: 1}).Add(Money{Minor: 1})
+			},
+		},
+		{
+			name: "add invalid other",
+			op: func() (Money, error) {
+				return (Money{Minor: 1, Currency: "MXN"}).Add(Money{Minor: 1, Currency: "ZZZ"})
+			},
+		},
+		{
+			name: "sub invalid currency",
+			op: func() (Money, error) {
+				return (Money{Minor: 1, Currency: "ZZZ"}).Sub(Money{Minor: 1, Currency: "ZZZ"})
+			},
+		},
+		{
+			name: "mul rate invalid currency",
+			op: func() (Money, error) {
+				return (Money{Minor: 100, Currency: "ZZZ"}).MulRate("0.07", HalfUp)
+			},
+		},
+		{
+			name: "mul rate empty currency",
+			op: func() (Money, error) {
+				return (Money{Minor: 100}).MulRate("0.07", HalfUp)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := tt.op(); !errors.Is(err, ErrUnknownCurrency) {
+				t.Fatalf("error = %v, want ErrUnknownCurrency", err)
+			}
+		})
+	}
+}
+
 func TestMulRateRejectsUnknownRoundingMode(t *testing.T) {
 	_, err := Money{Minor: 100, Currency: "MXN"}.MulRate("0.07", RoundingMode(1))
 	if !errors.Is(err, ErrUnsupportedRounding) {
