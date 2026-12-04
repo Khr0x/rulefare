@@ -303,7 +303,19 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	// encoding/json silently keeps the last value of a duplicate key. Reject
 	// duplicates before a valid value can hide an invalid one, then walk every
 	// string so a NUL cannot reach PostgreSQL as a 500.
-	if containsDuplicateKeys(data) || containsNULString(data) {
+	duplicate, err := containsDuplicateKeys(data)
+	if err != nil {
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"invalid JSON body", requestID)
+		return false
+	}
+	nul, err := containsNULString(data)
+	if err != nil {
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"invalid JSON body", requestID)
+		return false
+	}
+	if duplicate || nul {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
 		return false
@@ -328,20 +340,20 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 // containsDuplicateKeys walks every object because encoding/json keeps only
 // the last value of a repeated key. Keys are compared case-insensitively,
 // matching encoding/json's struct-field matching.
-func containsDuplicateKeys(data []byte) bool {
+func containsDuplicateKeys(data []byte) (bool, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	return scanDuplicateObjects(decoder)
 }
 
-func scanDuplicateObjects(decoder *json.Decoder) bool {
+func scanDuplicateObjects(decoder *json.Decoder) (bool, error) {
 	token, err := decoder.Token()
 	if err != nil {
-		return false // The real decoder reports malformed JSON.
+		return false, err
 	}
 	delim, ok := token.(json.Delim)
 	if !ok {
-		return false
+		return false, nil
 	}
 	switch delim {
 	case '{':
@@ -349,43 +361,50 @@ func scanDuplicateObjects(decoder *json.Decoder) bool {
 		for decoder.More() {
 			keyToken, err := decoder.Token()
 			if err != nil {
-				return false
+				return false, err
 			}
 			key, ok := keyToken.(string)
 			if !ok {
-				return false
+				return false, errors.New("JSON object key is not a string")
 			}
 			canonical := strings.ToLower(key)
 			if _, duplicate := seen[canonical]; duplicate {
-				return true
+				return true, nil
 			}
 			seen[canonical] = struct{}{}
-			if scanDuplicateObjects(decoder) {
-				return true
+			if duplicate, err := scanDuplicateObjects(decoder); duplicate || err != nil {
+				return duplicate, err
 			}
 		}
-		_, _ = decoder.Token() // closing '}'
+		if _, err := decoder.Token(); err != nil { // closing '}'
+			return false, err
+		}
 	case '[':
 		for decoder.More() {
-			if scanDuplicateObjects(decoder) {
-				return true
+			if duplicate, err := scanDuplicateObjects(decoder); duplicate || err != nil {
+				return duplicate, err
 			}
 		}
-		_, _ = decoder.Token() // closing ']'
+		if _, err := decoder.Token(); err != nil { // closing ']'
+			return false, err
+		}
 	}
-	return false
+	return false, nil
 }
 
-func containsNULString(data []byte) bool {
+func containsNULString(data []byte) (bool, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber() // Keep scanning past numbers outside float64 range.
 	for {
 		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			return false, nil
+		}
 		if err != nil {
-			return false // The real decoder reports malformed JSON.
+			return false, err
 		}
 		if value, ok := token.(string); ok && strings.IndexByte(value, 0) >= 0 {
-			return true
+			return true, nil
 		}
 	}
 }

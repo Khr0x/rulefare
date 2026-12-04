@@ -249,6 +249,7 @@ func TestUpdateOrganizationValidation(t *testing.T) {
 		{name: "empty object", body: `{}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "unknown field", body: `{"nombre":"Agencia"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "malformed JSON", body: `{"name":`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "malformed array", body: `{"organization_id":[1 2],"name":"Agencia"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "extra JSON document", body: `{"name":"A"} {"name":"B"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "null body", body: `null`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "null name with valid currency", body: `{"name":null,"currency":"USD"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
