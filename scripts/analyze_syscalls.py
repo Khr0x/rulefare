@@ -34,14 +34,17 @@ def complete_calls(lines):
 def analyze(lines):
     records = complete_calls(lines)
     eventfds = set()
+    windows = {}
+    counts = collections.defaultdict(collections.Counter)
+    active = None
     for line in records:
         match = re.search(r'\beventfd2?\([^)]*\)\s*=\s*(\d+)', line)
         if match:
             eventfds.add(int(match.group(1)))
+        match = re.search(r'\bclose\((\d+)\)', line)
+        if match:
+            eventfds.discard(int(match.group(1)))
 
-    windows = {}
-    active = None
-    for line in records:
         marker = re.search(r'write\(2, "RULEFARE_IO_(BEGIN|END) (\w+)\\n"', line)
         if marker:
             kind, name = marker.groups()
@@ -55,19 +58,6 @@ def analyze(lines):
             continue
         if active is not None:
             windows[active].append(line)
-    assert active is None
-    assert set(windows) == {'control', 'repeated100', 'unique100', 'unique10000', 'invalid', 'no_match'}
-    control = '\n'.join(windows['control'])
-    assert re.search(r'openat\(.*testdata/schema.json', control), 'file positive control absent'
-    assert 'socket(AF_INET' in control, 'network positive control absent'
-    rows = ['Positive control: file open and network socket observed.']
-    for name, lines in windows.items():
-        if name == 'control':
-            continue
-        # Signals and exit notices are not I/O syscalls. Runtime readiness waits
-        # may appear; retain them in the report rather than attributing them to disk.
-        calls = collections.Counter()
-        for line in lines:
             match = re.match(r'\s*\d+\s+(\w+)\(', line)
             if match:
                 name_of_call = match[1]
@@ -80,9 +70,20 @@ def analyze(lines):
                         # Go's runtime wakes the netpoller through an eventfd.
                         # This is internal synchronization, not external I/O.
                         name_of_call = 'eventfd_' + name_of_call
-                calls[name_of_call] += 1
-            else:
+                counts[active][name_of_call] += 1
+    assert active is None
+    assert set(windows) == {'control', 'repeated100', 'unique100', 'unique10000', 'invalid', 'no_match'}
+    control = '\n'.join(windows['control'])
+    assert re.search(r'openat\(.*testdata/schema.json', control), 'file positive control absent'
+    assert 'socket(AF_INET' in control, 'network positive control absent'
+    rows = ['Positive control: file open and network socket observed.']
+    for name, lines in windows.items():
+        if name == 'control':
+            continue
+        for line in lines:
+            if not re.match(r'\s*\d+\s+(\w+)\(', line):
                 assert '--- SIG' in line or '+++ exited' in line, line
+        calls = counts[name]
         rows.append(f'{name}: observed={dict(calls)}')
         assert not (set(calls) - {
             'epoll_pwait', 'epoll_wait', 'epoll_pwait2', 'mmap_anonymous',

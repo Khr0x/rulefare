@@ -40,6 +40,15 @@ class SyscallTraceTests(unittest.TestCase):
         self.assertIn("'eventfd_write': 1", report)
         self.assertIn("'eventfd_read': 1", report)
 
+    def test_eventfd_fd_reuse_is_rejected(self):
+        lines = [
+            '10 eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK) = 6',
+            '10 close(6) = 0',
+            '10 openat(AT_FDCWD, "/tmp/file", O_RDONLY) = 6',
+        ] + trace(['10 read(6, "data", 4) = 4'])
+        with self.assertRaises(AssertionError):
+            analyze(lines)
+
     def test_split_arguments_and_markers(self):
         lines = trace(['11 mmap(NULL, 4096, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, <unfinished ...>',
                        '11 <... mmap resumed> -1, 0) = 0xffff0000'])
