@@ -96,22 +96,23 @@ func FuzzMoneyParse(f *testing.F) {
 		got, err := Parse(amount, currency)
 		if valid {
 			if err != nil || got.Minor != want || got.Currency != currency {
-				t.Fatalf("Parse(%q, %q) = %+v, %v; reference wants %d %s",
-					amount, currency, got, err, want, currency)
+				t.Fatalf("Parse(%q, %q) = %d %s, %v; reference wants %d %s",
+					amount, currency, got.Minor, got.Currency, err, want, currency)
 			}
 			data, err := got.MarshalJSON()
 			if err != nil {
-				t.Fatalf("MarshalJSON(%+v): %v", got, err)
+				t.Fatalf("MarshalJSON(%d %s): %v", got.Minor, got.Currency, err)
 			}
 			var decoded Money
 			if err := decoded.UnmarshalJSON(data); err != nil || decoded != got {
-				t.Fatalf("JSON round trip %+v -> %s -> %+v, %v", got, data, decoded, err)
+				t.Fatalf("JSON round trip %d %s -> %s -> %d %s, %v",
+					got.Minor, got.Currency, data, decoded.Minor, decoded.Currency, err)
 			}
 			return
 		}
 		if err == nil {
-			t.Fatalf("Parse(%q, %q) accepted an input the reference rejects: %+v",
-				amount, currency, got)
+			t.Fatalf("Parse(%q, %q) accepted an input the reference rejects: %d %s",
+				amount, currency, got.Minor, got.Currency)
 		}
 	})
 }
@@ -150,14 +151,14 @@ func FuzzMulRate(f *testing.F) {
 		got, err := m.MulRate(rate, HalfUp)
 		if valid {
 			if err != nil || got.Minor != want || got.Currency != m.Currency {
-				t.Fatalf("MulRate(%d, %q) = %+v, %v; reference wants %d MXN",
-					minor, rate, got, err, want)
+				t.Fatalf("MulRate(%d, %q) = %d %s, %v; reference wants %d MXN",
+					minor, rate, got.Minor, got.Currency, err, want)
 			}
 			return
 		}
 		if err == nil {
-			t.Fatalf("MulRate(%d, %q) accepted an input the reference rejects: %+v",
-				minor, rate, got)
+			t.Fatalf("MulRate(%d, %q) accepted an input the reference rejects: %d %s",
+				minor, rate, got.Minor, got.Currency)
 		}
 	})
 }
