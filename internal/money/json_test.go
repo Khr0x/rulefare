@@ -97,6 +97,20 @@ func TestUnmarshalJSON(t *testing.T) {
 	}
 }
 
+func TestUnmarshalJSONAcceptsWhitespace(t *testing.T) {
+	// Whitespace padding is valid JSON and must not be rejected by an
+	// arbitrary document size limit.
+	pad := strings.Repeat(" ", 600)
+	body := []byte("{" + pad + `"amount": "1.00",` + pad + `"currency": "MXN"` + pad + "}")
+	var got Money
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("UnmarshalJSON padded document: %v", err)
+	}
+	if got != (Money{Minor: 100, Currency: "MXN"}) {
+		t.Fatalf("UnmarshalJSON padded document = %+v, want 100 MXN", got)
+	}
+}
+
 func TestJSONRoundTrip(t *testing.T) {
 	values := []Money{
 		{Minor: 0, Currency: "MXN"},

@@ -23,17 +23,11 @@ func (m Money) MarshalJSON() ([]byte, error) {
 	return json.Marshal(moneyJSON{Amount: formatMinor(m.Minor, exponent), Currency: m.Currency})
 }
 
-const maxJSONLength = 512
-
 // UnmarshalJSON decodes an amount from a string. It rejects JSON numbers,
 // unknown fields and duplicate keys so an ambiguous document cannot choose a
-// value silently. A valid Money document is tiny, so the size is bounded
-// before decoding. Keys are checked before their values are tokenized, so a
-// rejected value is not copied into memory.
+// value silently. Keys are checked before their values are tokenized, so a
+// rejected array or unknown value is not copied into memory.
 func (m *Money) UnmarshalJSON(data []byte) error {
-	if len(data) > maxJSONLength {
-		return fmt.Errorf("%w: JSON document too large", ErrInvalidAmount)
-	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var wire moneyJSON
