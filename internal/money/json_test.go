@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -98,6 +99,56 @@ func TestUnmarshalJSON(t *testing.T) {
 			}
 			if m != (Money{Minor: 1, Currency: "USD"}) {
 				t.Fatalf("UnmarshalJSON mutated the receiver on error: %+v", m)
+			}
+		})
+	}
+}
+
+func TestUnmarshalJSONLargeRejectionsUseBoundedMemory(t *testing.T) {
+	space := strings.Repeat(" ", 1<<20)
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{
+			name: "padding and key",
+			body: []byte(`{` + space + `"` + strings.Repeat("k", 1<<20) + `":"1.00","currency":"MXN"}`),
+		},
+		{
+			name: "amount number",
+			body: []byte(`{"amount":` + strings.Repeat("9", 1<<20) + `,"currency":"MXN"}`),
+		},
+		{
+			name: "amount string",
+			body: []byte(`{"amount":"` + strings.Repeat("9", 1<<20) + `","currency":"MXN"}`),
+		},
+		{
+			name: "unknown field",
+			body: []byte(`{"amount":"1.00","currency":"MXN","extra":[` + strings.Repeat("0,", 1<<19) + `0]}`),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var m Money
+			if err := m.UnmarshalJSON(tc.body); !errors.Is(err, ErrInvalidAmount) {
+				t.Fatalf("setup error = %v, want ErrInvalidAmount", err)
+			}
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			const runs = 5
+			for i := 0; i < runs; i++ {
+				if err := m.UnmarshalJSON(tc.body); !errors.Is(err, ErrInvalidAmount) {
+					t.Fatalf("run %d error = %v, want ErrInvalidAmount", i, err)
+				}
+			}
+			runtime.ReadMemStats(&after)
+			allocated := after.TotalAlloc - before.TotalAlloc
+			// The old decoder grew its buffer with the input (about 12 MiB for
+			// this case). A bounded parser stays far below this threshold.
+			const limit = 1 << 20
+			if allocated > limit {
+				t.Fatalf("allocated %d bytes for %d rejections; want <= %d", allocated, runs, limit)
 			}
 		})
 	}

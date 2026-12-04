@@ -73,6 +73,7 @@ var parseSeeds = []parseInput{
 	{amount: "-0.01", currency: "USD"},
 	{amount: "2.50", currency: "CAD"},
 	{amount: "3.75", currency: "CHF"},
+	{amount: "42.00", currency: "CHF"},
 	{amount: "1000", currency: "JPY"},
 	{amount: "7.123", currency: "KWD"},
 	{amount: "0.6000", currency: "UYW"},
@@ -97,6 +98,14 @@ func FuzzMoneyParse(f *testing.F) {
 			if err != nil || got.Minor != want || got.Currency != currency {
 				t.Fatalf("Parse(%q, %q) = %+v, %v; reference wants %d %s",
 					amount, currency, got, err, want, currency)
+			}
+			data, err := got.MarshalJSON()
+			if err != nil {
+				t.Fatalf("MarshalJSON(%+v): %v", got, err)
+			}
+			var decoded Money
+			if err := decoded.UnmarshalJSON(data); err != nil || decoded != got {
+				t.Fatalf("JSON round trip %+v -> %s -> %+v, %v", got, data, decoded, err)
 			}
 			return
 		}
