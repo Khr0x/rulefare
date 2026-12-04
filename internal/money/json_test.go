@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -49,6 +50,9 @@ func TestUnmarshalJSON(t *testing.T) {
 		t.Fatalf("UnmarshalJSON = %+v, want 6000 MXN", got)
 	}
 
+	// Large rejected values must not be copied before the decoder rejects the
+	// field. These inputs are ~1 MiB but hit the early key/type checks.
+	largeArray := "[" + strings.Repeat("0,", 1<<19) + "0]"
 	tests := []struct {
 		name    string
 		body    string
@@ -68,6 +72,8 @@ func TestUnmarshalJSON(t *testing.T) {
 		{name: "array instead of object", body: `[]`, wantErr: ErrInvalidAmount},
 		{name: "null object", body: `null`, wantErr: ErrInvalidAmount},
 		{name: "object amount", body: `{"amount":{},"currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "large unknown field", body: `{"amount":"1.00","currency":"MXN","extra":` + largeArray + `}`, wantErr: ErrInvalidAmount},
+		{name: "large amount array", body: `{"amount":` + largeArray + `,"currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		// encoding/json rejects malformed input before calling UnmarshalJSON,
 		// so the sentinel does not survive this path.
 		{name: "malformed JSON", body: `{"amount":`, anyErr: true},

@@ -23,10 +23,17 @@ func (m Money) MarshalJSON() ([]byte, error) {
 	return json.Marshal(moneyJSON{Amount: formatMinor(m.Minor, exponent), Currency: m.Currency})
 }
 
+const maxJSONLength = 512
+
 // UnmarshalJSON decodes an amount from a string. It rejects JSON numbers,
 // unknown fields and duplicate keys so an ambiguous document cannot choose a
-// value silently.
+// value silently. A valid Money document is tiny, so the size is bounded
+// before decoding. Keys are checked before their values are tokenized, so a
+// rejected value is not copied into memory.
 func (m *Money) UnmarshalJSON(data []byte) error {
+	if len(data) > maxJSONLength {
+		return fmt.Errorf("%w: JSON document too large", ErrInvalidAmount)
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var wire moneyJSON
@@ -49,29 +56,30 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 		if !ok {
 			return fmt.Errorf("%w: expected a JSON object key", ErrInvalidAmount)
 		}
+		switch key {
+		case "amount", "currency":
+		default:
+			return fmt.Errorf("%w: unknown field %q", ErrInvalidAmount, key)
+		}
 		if seen[key] {
 			return fmt.Errorf("%w: duplicate field %q", ErrInvalidAmount, key)
 		}
 		seen[key] = true
 
-		var raw json.RawMessage
-		if err := decoder.Decode(&raw); err != nil {
+		// Token decodes a string without materializing arrays or objects.
+		valueToken, err := decoder.Token()
+		if err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidAmount, err)
 		}
-		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return fmt.Errorf("%w: field %q must not be null", ErrInvalidAmount, key)
+		value, ok := valueToken.(string)
+		if !ok {
+			return fmt.Errorf("%w: field %q must be a string", ErrInvalidAmount, key)
 		}
 		switch key {
 		case "amount":
-			if err := json.Unmarshal(raw, &wire.Amount); err != nil {
-				return fmt.Errorf("%w: amount must be a string", ErrInvalidAmount)
-			}
+			wire.Amount = value
 		case "currency":
-			if err := json.Unmarshal(raw, &wire.Currency); err != nil {
-				return fmt.Errorf("%w: currency must be a string", ErrInvalidAmount)
-			}
-		default:
-			return fmt.Errorf("%w: unknown field %q", ErrInvalidAmount, key)
+			wire.Currency = value
 		}
 	}
 	if _, err := decoder.Token(); err != nil {

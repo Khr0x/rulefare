@@ -6,32 +6,28 @@ import (
 	"testing"
 )
 
-type parseSeed struct {
+type parseInput struct {
 	amount   string
 	currency string
-	minor    int64
 }
 
-// validParseSeeds are known inputs that must keep parsing successfully. A
-// fuzz target that silently accepts every rejection would fail while the seeds
-// are checked, before mutation starts.
-var validParseSeeds = []parseSeed{
-	{amount: "60.00", currency: "MXN", minor: 6000},
-	{amount: "8000.00", currency: "MXN", minor: 800000},
-	{amount: "-0.01", currency: "USD", minor: -1},
-	{amount: "1000", currency: "JPY", minor: 1000},
-	{amount: "7.123", currency: "KWD", minor: 7123},
-	{amount: "0.6000", currency: "UYW", minor: 6000},
+// expectedParse maps known-valid inputs to the minor units they must produce.
+// The fuzz body checks this table on every iteration, not only while seeding,
+// so a mutation that rejects a valid amount fails even when the fuzzer
+// generates it later.
+var expectedParse = map[parseInput]int64{
+	{amount: "60.00", currency: "MXN"}:   6000,
+	{amount: "8000.00", currency: "MXN"}: 800000,
+	{amount: "-0.01", currency: "USD"}:   -1,
+	{amount: "2.50", currency: "CAD"}:    250,
+	{amount: "1000", currency: "JPY"}:    1000,
+	{amount: "7.123", currency: "KWD"}:   7123,
+	{amount: "0.6000", currency: "UYW"}:  6000,
 }
 
 func FuzzMoneyParse(f *testing.F) {
-	for _, seed := range validParseSeeds {
-		m, err := Parse(seed.amount, seed.currency)
-		if err != nil || m.Minor != seed.minor || m.Currency != seed.currency {
-			f.Fatalf("Parse(%q, %q) = %+v, %v; want %d %s",
-				seed.amount, seed.currency, m, err, seed.minor, seed.currency)
-		}
-		f.Add(seed.amount, seed.currency)
+	for input := range expectedParse {
+		f.Add(input.amount, input.currency)
 	}
 	for _, seed := range []struct {
 		amount   string
@@ -45,7 +41,12 @@ func FuzzMoneyParse(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, amount, currency string) {
+		want, known := expectedParse[parseInput{amount: amount, currency: currency}]
 		m, err := Parse(amount, currency)
+		if known && (err != nil || m.Minor != want || m.Currency != currency) {
+			t.Fatalf("Parse(%q, %q) = %+v, %v; want %d %s",
+				amount, currency, m, err, want, currency)
+		}
 		if err != nil {
 			return
 		}
@@ -69,32 +70,28 @@ func FuzzMoneyParse(f *testing.F) {
 	})
 }
 
-type rateSeed struct {
+type rateInput struct {
 	minor int64
 	rate  string
-	want  int64
 }
 
-// validRateSeeds are known calculations that must keep succeeding with the
-// expected HALF_UP result, so an always-error MulRate cannot pass the fuzz
-// target silently.
-var validRateSeeds = []rateSeed{
-	{minor: 800000, rate: "0.07", want: 56000},
-	{minor: -5, rate: "0.1", want: -1},
-	{minor: 25, rate: "0.1", want: 3},
-	{minor: 1, rate: "0.00000000001", want: 0},
-	{minor: 0, rate: "0", want: 0},
-	{minor: math.MaxInt64, rate: "1", want: math.MaxInt64},
+// expectedRate maps known-valid calculations to the expected HALF_UP result.
+// The fuzz body checks this table on every iteration, not only while seeding,
+// so a mutation that rejects a valid rate fails even when the fuzzer generates
+// it later.
+var expectedRate = map[rateInput]int64{
+	{minor: 800000, rate: "0.07"}:     56000,
+	{minor: -5, rate: "0.1"}:          -1,
+	{minor: 25, rate: "0.1"}:          3,
+	{minor: 250, rate: "0.25"}:        63,
+	{minor: 1, rate: "0.00000000001"}: 0,
+	{minor: 0, rate: "0"}:             0,
+	{minor: math.MaxInt64, rate: "1"}: math.MaxInt64,
 }
 
 func FuzzMulRate(f *testing.F) {
-	for _, seed := range validRateSeeds {
-		got, err := (Money{Minor: seed.minor, Currency: "MXN"}).MulRate(seed.rate, HalfUp)
-		if err != nil || got.Minor != seed.want || got.Currency != "MXN" {
-			f.Fatalf("MulRate(%d, %q) = %+v, %v; want %d MXN",
-				seed.minor, seed.rate, got, err, seed.want)
-		}
-		f.Add(seed.minor, seed.rate)
+	for input := range expectedRate {
+		f.Add(input.minor, input.rate)
 	}
 	for _, seed := range []struct {
 		minor int64
@@ -109,7 +106,12 @@ func FuzzMulRate(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, minor int64, rate string) {
 		m := Money{Minor: minor, Currency: "MXN"}
+		want, known := expectedRate[rateInput{minor: minor, rate: rate}]
 		got, err := m.MulRate(rate, HalfUp)
+		if known && (err != nil || got.Minor != want || got.Currency != m.Currency) {
+			t.Fatalf("MulRate(%d, %q) = %+v, %v; want %d MXN",
+				minor, rate, got, err, want)
+		}
 		if err != nil {
 			return
 		}
@@ -118,12 +120,12 @@ func FuzzMulRate(f *testing.F) {
 			t.Fatalf("MulRate accepted rate %q that big.Rat rejects", rate)
 		}
 		product := new(big.Rat).Mul(new(big.Rat).SetInt64(minor), value)
-		want, ok := new(big.Int).SetString(product.FloatString(0), 10)
-		if !ok || !want.IsInt64() {
+		exact, ok := new(big.Int).SetString(product.FloatString(0), 10)
+		if !ok || !exact.IsInt64() {
 			t.Fatalf("MulRate(%d, %q) returned %d for an out-of-range result", minor, rate, got.Minor)
 		}
-		if got.Minor != want.Int64() || got.Currency != m.Currency {
-			t.Fatalf("MulRate(%d, %q) = %+v; big.Rat says %d MXN", minor, rate, got, want.Int64())
+		if got.Minor != exact.Int64() || got.Currency != m.Currency {
+			t.Fatalf("MulRate(%d, %q) = %+v; big.Rat says %d MXN", minor, rate, got, exact.Int64())
 		}
 	})
 }
