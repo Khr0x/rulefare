@@ -51,9 +51,9 @@ def analyze(lines):
                 eventfds.add(new)
             else:
                 eventfds.discard(new)
-        match = re.search(r'\bdup[23]\((\d+),\s*(\d+)', line)
+        match = re.search(r'\bdup[23]\((\d+),\s*(\d+)(?:\s*,\s*[^)]*)?\)\s*=\s*(\d+)', line)
         if match:
-            old, new = (int(group) for group in match.groups())
+            old, new = int(match.group(1)), int(match.group(2))
             if old in eventfds:
                 eventfds.add(new)
             else:
