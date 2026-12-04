@@ -124,7 +124,7 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 				"path", r.URL.Path,
 				"status", rec.status,
 				"bytes", rec.bytes,
-				"duration_ms", float64(time.Since(start).Microseconds()) / 1000,
+				"duration_us", time.Since(start).Microseconds(),
 			}
 			if panicked {
 				failure := "panic"

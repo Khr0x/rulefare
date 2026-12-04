@@ -74,8 +74,8 @@ func TestObserveLogsOneLinePerRequest(t *testing.T) {
 			t.Errorf("%s = %v, want %v", key, entry[key], want)
 		}
 	}
-	if _, ok := entry["duration_ms"].(float64); !ok {
-		t.Errorf("duration_ms missing: %v", entry)
+	if _, ok := entry["duration_us"].(float64); !ok {
+		t.Errorf("duration_us missing: %v", entry)
 	}
 	if !hex32.MatchString(entry["trace_id"].(string)) {
 		t.Errorf("trace_id %v is not 32 hex chars", entry["trace_id"])

@@ -112,23 +112,12 @@ func TestTenancyDependencyBoundary(t *testing.T) {
 	}
 }
 
-// floatException names the only floating-point identifier allowed in one
-// production file. The guard exists so monetary code cannot adopt binary
-// floating point by accident; add entries only for non-monetary telemetry.
-type floatException struct {
-	file string
-	name string
-}
-
-var floatExceptions = []floatException{
-	{file: "internal/httpapi/middleware.go", name: "float64"}, // duration_ms telemetry
-}
-
 // TestNoFloatingPointInInternal walks the AST of production files under
-// internal/ and fails on float32 or float64 outside floatExceptions. Test files
-// are skipped because decoding JSON numbers into float64 is legitimate there.
+// internal/ and fails on float32 or float64. Money stays in exact integer minor
+// units; there is no exception list that could hide a new use. Test files are
+// skipped because decoding JSON numbers into float64 is legitimate there.
 func TestNoFloatingPointInInternal(t *testing.T) {
-	found, err := floatViolations(os.DirFS("."), "internal", floatExceptions)
+	found, err := floatViolations(os.DirFS("."), "internal")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,38 +134,28 @@ func TestFloatGuardDetectsViolations(t *testing.T) {
 		"internal/money/money_test.go": {
 			Data: []byte("package money\n\nvar ignored float64\n"),
 		},
+		// Every occurrence in one file must be reported, not just the first.
 		"internal/httpapi/middleware.go": {
-			Data: []byte("package httpapi\n\nvar duration = float64(1)\n"),
+			Data: []byte("package httpapi\n\nvar duration = float64(1)\nvar saldo float64\n"),
 		},
 	}
 
-	found, err := floatViolations(fsys, "internal", nil)
+	found, err := floatViolations(fsys, "internal")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []string{
 		"internal/httpapi/middleware.go:3: float64",
+		"internal/httpapi/middleware.go:4: float64",
 		"internal/money/money.go:4: float64",
 		"internal/money/money.go:5: float32",
 	}
 	if !slices.Equal(found, want) {
 		t.Fatalf("float violations = %q, want %q", found, want)
 	}
-
-	found, err = floatViolations(fsys, "internal", floatExceptions)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want = []string{
-		"internal/money/money.go:4: float64",
-		"internal/money/money.go:5: float32",
-	}
-	if !slices.Equal(found, want) {
-		t.Fatalf("float violations with exceptions = %q, want %q", found, want)
-	}
 }
 
-func floatViolations(fsys fs.FS, root string, exceptions []floatException) ([]string, error) {
+func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	var found []string
 	err := fs.WalkDir(fsys, root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -198,11 +177,6 @@ func floatViolations(fsys fs.FS, root string, exceptions []floatException) ([]st
 			ident, ok := node.(*ast.Ident)
 			if !ok || (ident.Name != "float32" && ident.Name != "float64") {
 				return true
-			}
-			for _, exception := range exceptions {
-				if exception.file == path && exception.name == ident.Name {
-					return true
-				}
 			}
 			found = append(found, fmt.Sprintf("%s:%d: %s", path, fset.Position(ident.Pos()).Line, ident.Name))
 			return true
