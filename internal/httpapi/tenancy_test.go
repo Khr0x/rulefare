@@ -304,6 +304,7 @@ func TestUpdateOrganizationRejectsAmbiguousContentTypeParameters(t *testing.T) {
 		`application/json; charset=utf-8; charset*=utf-8''iso-8859-1`,
 		`application/json; charset*=utf-8''utf-8`,
 		`application/json; charset=iso-8859-1`,
+		`application/json; charset="utf -8"`,
 		`application/json; boundary=x`,
 	} {
 		req := httptest.NewRequest(http.MethodPatch, "/v1/organization", strings.NewReader(`{"name":"Agencia"}`))

@@ -412,12 +412,12 @@ func containsNULString(data []byte) (bool, error) {
 	}
 }
 
-// validContentType is an allowlist instead of a MIME parser: extended
-// parameters (charset*, continuations) can normalize into an accepted value.
+// validContentType is a strict allowlist instead of a MIME parser: extended
+// parameters (charset*, continuations) and quoted or spaced values can
+// normalize into an accepted value. Only these exact forms are allowed.
 func validContentType(value string) bool {
-	normalized := strings.ToLower(strings.Join(strings.Fields(value), ""))
-	switch normalized {
-	case "application/json", "application/json;charset=utf-8", `application/json;charset="utf-8"`:
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "application/json", "application/json;charset=utf-8", "application/json; charset=utf-8":
 		return true
 	default:
 		return false
