@@ -262,6 +262,8 @@ func TestUpdateOrganizationValidation(t *testing.T) {
 		{name: "wrong type overridden by duplicate key", body: `{"name":42,"name":"Agencia"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "case-insensitive duplicate key", body: `{"name":null,"Name":"Agencia"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "NUL after huge number", body: `{"organization_id":[1e400,"\u0000"],"name":"Nombre nuevo"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "incomplete high surrogate", body: `{"name":"Agencia\uD800"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "lone low surrogate", body: `{"name":"Agencia\uDC00"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "wrong content type", body: `{"name":"A"}`, contentType: "text/plain", wantStatus: http.StatusUnsupportedMediaType, wantCode: "UNSUPPORTED_MEDIA_TYPE"},
 	}
 	for _, tc := range cases {
@@ -315,6 +317,38 @@ func TestUpdateOrganizationRejectsAmbiguousContentTypeParameters(t *testing.T) {
 		if rec.Code != http.StatusUnsupportedMediaType {
 			t.Fatalf("Content-Type %q: status = %d, want 415", contentType, rec.Code)
 		}
+	}
+}
+
+func TestUpdateOrganizationAcceptsQuotedCharsetAndSurrogatePair(t *testing.T) {
+	const orgA tenancy.OrgID = "org-a"
+	store := &fakeTenancyStore{
+		authenticate: func(_ context.Context, _ string) (tenancy.OrgID, error) { return orgA, nil },
+		updateOrganization: func(_ context.Context, _ tenancy.OrgID, update tenancy.OrganizationUpdate) (tenancy.Organization, error) {
+			return tenancy.Organization{ID: orgA, Name: *update.Name, Currency: "MXN"}, nil
+		},
+	}
+	handler, _ := testTenancyHandler(t, store)
+
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{name: "quoted charset", contentType: `application/json; charset="utf-8"`, body: `{"name":"Agencia"}`},
+		{name: "valid surrogate pair", contentType: "application/json", body: `{"name":"Agencia \uD83D\uDE00"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPatch, "/v1/organization", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", tc.contentType)
+			req.Header.Set("Authorization", "Bearer "+testToken)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

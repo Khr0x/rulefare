@@ -305,20 +305,21 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	}
 	// encoding/json silently keeps the last value of a duplicate key. Reject
 	// duplicates before a valid value can hide an invalid one, then walk every
-	// string so a NUL cannot reach PostgreSQL as a 500.
+	// string so a NUL or an incomplete Unicode escape (decoded as U+FFFD)
+	// cannot reach PostgreSQL.
 	duplicate, err := containsDuplicateKeys(data)
 	if err != nil {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
 		return false
 	}
-	nul, err := containsNULString(data)
+	invalid, err := containsInvalidString(data)
 	if err != nil {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
 		return false
 	}
-	if duplicate || nul {
+	if duplicate || invalid {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
 		return false
@@ -395,7 +396,7 @@ func scanDuplicateObjects(decoder *json.Decoder) (bool, error) {
 	return false, nil
 }
 
-func containsNULString(data []byte) (bool, error) {
+func containsInvalidString(data []byte) (bool, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber() // Keep scanning past numbers outside float64 range.
 	for {
@@ -406,8 +407,13 @@ func containsNULString(data []byte) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if value, ok := token.(string); ok && strings.IndexByte(value, 0) >= 0 {
-			return true, nil
+		if value, ok := token.(string); ok {
+			// U+FFFD is what encoding/json substitutes for an unpaired
+			// surrogate such as \uD800. PostgreSQL would store the replacement
+			// character, so reject the body instead.
+			if strings.IndexByte(value, 0) >= 0 || strings.ContainsRune(value, utf8.RuneError) {
+				return true, nil
+			}
 		}
 	}
 }
@@ -417,7 +423,9 @@ func containsNULString(data []byte) (bool, error) {
 // normalize into an accepted value. Only these exact forms are allowed.
 func validContentType(value string) bool {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "application/json", "application/json;charset=utf-8", "application/json; charset=utf-8":
+	case "application/json",
+		"application/json;charset=utf-8", "application/json; charset=utf-8",
+		`application/json;charset="utf-8"`, `application/json; charset="utf-8"`:
 		return true
 	default:
 		return false
