@@ -239,7 +239,13 @@ func newAPIKeyResponse(key tenancy.APIKey) apiKeyResponse {
 // the response itself and reports whether decoding succeeded.
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	requestID := RequestID(r.Context())
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	contentTypes := r.Header.Values("Content-Type")
+	if len(contentTypes) != 1 {
+		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
+			"Unsupported Media Type", "Content-Type must be a single application/json value", requestID)
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(contentTypes[0])
 	if err != nil || mediaType != "application/json" {
 		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
 			"Unsupported Media Type", "Content-Type must be application/json", requestID)
