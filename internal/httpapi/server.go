@@ -51,9 +51,15 @@ func requireAPIKeyForV1(auth APIKeyAuthenticator, next http.Handler) http.Handle
 
 // isV1Path reports whether ServeMux could resolve u to /v1 or /v1/... . It
 // checks the decoded path and the escaped path, because ServeMux cleans and
-// matches the escaped form. The first escaped segment is unescaped because
+// matches the escaped form. Raw prefixes cover CONNECT, whose path ServeMux
+// does not canonicalize. The first escaped segment is unescaped because
 // ServeMux matches patterns against unescaped segments.
 func isV1Path(u *url.URL) bool {
+	for _, candidate := range []string{u.Path, u.EscapedPath()} {
+		if candidate == "/v1" || strings.HasPrefix(candidate, "/v1/") {
+			return true
+		}
+	}
 	if cleaned := path.Clean(u.Path); cleaned == "/v1" || strings.HasPrefix(cleaned, "/v1/") {
 		return true
 	}
