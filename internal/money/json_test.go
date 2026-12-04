@@ -79,6 +79,7 @@ func TestUnmarshalJSON(t *testing.T) {
 		{name: "huge root number", body: strings.Repeat("9", 1<<20), wantErr: ErrInvalidAmount},
 		{name: "huge root string", body: `"` + strings.Repeat("9", 1<<20) + `"`, wantErr: ErrInvalidAmount},
 		{name: "huge key", body: `{"` + strings.Repeat("k", 1<<20) + `":"1.00","currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "huge whitespace and key", body: `{` + strings.Repeat(" ", 1<<20) + `"` + strings.Repeat("k", 1<<20) + `":"1.00","currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		// encoding/json rejects malformed input before calling UnmarshalJSON,
 		// so the sentinel does not survive this path.
 		{name: "malformed JSON", body: `{"amount":`, anyErr: true},
@@ -99,6 +100,31 @@ func TestUnmarshalJSON(t *testing.T) {
 				t.Fatalf("UnmarshalJSON mutated the receiver on error: %+v", m)
 			}
 		})
+	}
+}
+
+func TestUnmarshalJSONRejectsMalformedStructure(t *testing.T) {
+	for _, body := range []string{
+		`{"amount":"1.00" "currency":"MXN"}`,
+		`{"amount":"1.00","currency":"MXN",}`,
+		`{"amount":"1.00","currency":"MXN"`,
+		`{"amount":,"currency":"MXN"}`,
+	} {
+		var m Money
+		if err := m.UnmarshalJSON([]byte(body)); !errors.Is(err, ErrInvalidAmount) {
+			t.Errorf("UnmarshalJSON(%s) error = %v, want ErrInvalidAmount", body, err)
+		}
+	}
+}
+
+func TestUnmarshalJSONDecodesEscapes(t *testing.T) {
+	body := []byte(`{"am\u006funt":"\u0031.00","currency":"M\u0058N"}`)
+	var got Money
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("UnmarshalJSON escaped document: %v", err)
+	}
+	if got != (Money{Minor: 100, Currency: "MXN"}) {
+		t.Fatalf("UnmarshalJSON escaped document = %+v, want 100 MXN", got)
 	}
 }
 
@@ -124,6 +150,18 @@ func TestUnmarshalJSONAcceptsWhitespace(t *testing.T) {
 	}
 	if got != (Money{Minor: 100, Currency: "MXN"}) {
 		t.Fatalf("UnmarshalJSON padded document = %+v, want 100 MXN", got)
+	}
+}
+
+func TestUnmarshalJSONAcceptsLargeWhitespace(t *testing.T) {
+	pad := strings.Repeat(" ", 1<<20)
+	body := []byte("{" + pad + `"amount": "1.00",` + pad + `"currency": "MXN"` + pad + "}")
+	var got Money
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("UnmarshalJSON large padding: %v", err)
+	}
+	if got != (Money{Minor: 100, Currency: "MXN"}) {
+		t.Fatalf("UnmarshalJSON large padding = %+v, want 100 MXN", got)
 	}
 }
 

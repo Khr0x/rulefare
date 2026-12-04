@@ -1,7 +1,6 @@
 package money
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -21,47 +20,59 @@ func (m Money) MarshalJSON() ([]byte, error) {
 	return json.Marshal(moneyJSON{Amount: formatMinor(m.Minor, exponent), Currency: m.Currency})
 }
 
-// UnmarshalJSON decodes an amount from a string. It rejects JSON numbers,
-// unknown fields and duplicate keys so an ambiguous document cannot choose a
-// value silently. Keys are checked before their values are tokenized, so a
-// rejected array or unknown value is not copied into memory.
+// maxJSONValueLength bounds one raw quoted key or value. A valid amount is at
+// most 128 bytes and remains below this limit even with every digit escaped,
+// so the bound only rejects strings that Parse would discard anyway.
+const maxJSONValueLength = 1024
+
+// UnmarshalJSON decodes an amount from a string. It walks the object directly
+// over data instead of using json.Decoder: whitespace is skipped in place,
+// unknown fields are rejected before their values are read, and no rejected or
+// oversized value is copied. It requires exactly amount and currency as
+// non-null strings and rejects duplicate keys.
 func (m *Money) UnmarshalJSON(data []byte) error {
-	// Reject a non-object root before Token can materialize a large scalar.
-	first := nextNonSpace(data, 0)
-	if first >= len(data) || data[first] != '{' {
+	i := nextNonSpace(data, 0)
+	if i >= len(data) || data[i] != '{' {
 		return fmt.Errorf("%w: expected a JSON object", ErrInvalidAmount)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
+	i++
+
 	var wire moneyJSON
 	seen := make(map[string]bool, 2)
-
-	token, err := decoder.Token()
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidAmount, err)
-	}
-	delim, ok := token.(json.Delim)
-	if !ok || delim != '{' {
-		return fmt.Errorf("%w: expected a JSON object", ErrInvalidAmount)
-	}
-	for decoder.More() {
-		// Bound the raw key before Token decodes a huge rejected key.
-		keyStart, ok := nextKeyStart(data, decoder.InputOffset())
-		if !ok {
+	first := true
+	for {
+		i = nextNonSpace(data, i)
+		if i >= len(data) {
+			return fmt.Errorf("%w: unterminated JSON object", ErrInvalidAmount)
+		}
+		if data[i] == '}' {
+			i++
+			break
+		}
+		if !first {
+			if data[i] != ',' {
+				return fmt.Errorf("%w: expected ',' or '}'", ErrInvalidAmount)
+			}
+			i = nextNonSpace(data, i+1)
+			if i >= len(data) {
+				return fmt.Errorf("%w: unterminated JSON object", ErrInvalidAmount)
+			}
+			if data[i] == '}' {
+				return fmt.Errorf("%w: trailing comma", ErrInvalidAmount)
+			}
+		}
+		if data[i] != '"' {
 			return fmt.Errorf("%w: expected a JSON object key", ErrInvalidAmount)
 		}
-		keyEnd, ok := quotedValueEnd(data, keyStart)
-		if !ok || keyEnd-keyStart > maxJSONValueLength {
-			return fmt.Errorf("%w: object key is too long", ErrInvalidAmount)
+		keyEnd, ok := quotedValueEnd(data, i)
+		if !ok || keyEnd-i > maxJSONValueLength {
+			return fmt.Errorf("%w: invalid or oversized object key", ErrInvalidAmount)
 		}
-		keyToken, err := decoder.Token()
+		key, err := decodeJSONString(data[i:keyEnd])
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidAmount, err)
+			return err
 		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return fmt.Errorf("%w: expected a JSON object key", ErrInvalidAmount)
-		}
+		i = keyEnd
 		switch key {
 		case "amount", "currency":
 		default:
@@ -72,42 +83,33 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 		}
 		seen[key] = true
 
-		// Check the first byte of the value before Token decodes it: numbers,
-		// booleans, null, arrays and objects are rejected without being copied.
-		// Strings are bounded by their raw quoted length first.
-		start, ok := nextValueStart(data, decoder.InputOffset())
-		if !ok || data[start] != '"' {
+		i = nextNonSpace(data, i)
+		if i >= len(data) || data[i] != ':' {
+			return fmt.Errorf("%w: expected ':' after field %q", ErrInvalidAmount, key)
+		}
+		i = nextNonSpace(data, i+1)
+		if i >= len(data) || data[i] != '"' {
 			return fmt.Errorf("%w: field %q must be a string", ErrInvalidAmount, key)
 		}
-		end, ok := quotedValueEnd(data, start)
-		if !ok || end-start > maxJSONValueLength {
+		valueEnd, ok := quotedValueEnd(data, i)
+		if !ok || valueEnd-i > maxJSONValueLength {
 			return fmt.Errorf("%w: field %q is too long", ErrInvalidAmount, key)
 		}
-		valueToken, err := decoder.Token()
+		value, err := decodeJSONString(data[i:valueEnd])
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidAmount, err)
+			return err
 		}
-		value, ok := valueToken.(string)
-		if !ok {
-			return fmt.Errorf("%w: field %q must be a string", ErrInvalidAmount, key)
-		}
+		i = valueEnd
 		switch key {
 		case "amount":
 			wire.Amount = value
 		case "currency":
 			wire.Currency = value
 		}
+		first = false
 	}
-	if _, err := decoder.Token(); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidAmount, err)
-	}
-	// Check the bytes after the closing brace directly: Token would decode a
-	// trailing scalar before it could be rejected.
-	offset := decoder.InputOffset()
-	if offset < 0 || offset > int64(len(data)) {
-		return fmt.Errorf("%w: invalid decoder offset", ErrInvalidAmount)
-	}
-	if nextNonSpace(data, int(offset)) != len(data) {
+
+	if nextNonSpace(data, i) != len(data) {
 		return fmt.Errorf("%w: trailing JSON data", ErrInvalidAmount)
 	}
 	if !seen["amount"] || !seen["currency"] {
@@ -122,51 +124,12 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// maxJSONValueLength bounds one raw quoted field. A valid amount is at most
-// 128 bytes and remains below this limit even with every digit escaped, so the
-// bound only rejects strings that Parse would discard anyway.
-const maxJSONValueLength = 1024
-
-// nextValueStart returns the index of the first byte of the value that follows
-// the most recently read key. InputOffset points at the end of the key token;
-// this skips the colon and any JSON whitespace without consuming the decoder.
-// nextKeyStart returns the index of the opening quote of the next object key.
-// InputOffset points after the previous token; this skips whitespace and the
-// comma that may separate the previous value from the key.
-func nextKeyStart(data []byte, offset int64) (int, bool) {
-	if offset < 0 || offset >= int64(len(data)) {
-		return 0, false
+func decodeJSONString(raw []byte) (string, error) {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidAmount, err)
 	}
-	i := nextNonSpace(data, int(offset))
-	if i < len(data) && data[i] == ',' {
-		i = nextNonSpace(data, i+1)
-	}
-	if i >= len(data) || data[i] != '"' {
-		return 0, false
-	}
-	return i, true
-}
-
-func nextValueStart(data []byte, offset int64) (int, bool) {
-	if offset < 0 || offset >= int64(len(data)) {
-		return 0, false
-	}
-	i := nextNonSpace(data, int(offset))
-	if i >= len(data) || data[i] != ':' {
-		return 0, false
-	}
-	i = nextNonSpace(data, i+1)
-	if i >= len(data) {
-		return 0, false
-	}
-	return i, true
-}
-
-func nextNonSpace(data []byte, start int) int {
-	for start < len(data) && isJSONSpace(data[start]) {
-		start++
-	}
-	return start
+	return value, nil
 }
 
 // quotedValueEnd returns the index just past the closing quote of the JSON
@@ -186,6 +149,13 @@ func quotedValueEnd(data []byte, start int) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func nextNonSpace(data []byte, start int) int {
+	for start < len(data) && isJSONSpace(data[start]) {
+		start++
+	}
+	return start
 }
 
 func isJSONSpace(c byte) bool {
