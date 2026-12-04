@@ -1,0 +1,108 @@
+package money
+
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"testing"
+)
+
+func TestMarshalJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		money   Money
+		want    string
+		wantErr error
+	}{
+		{name: "two decimals", money: Money{Minor: 6000, Currency: "MXN"}, want: `{"amount":"60.00","currency":"MXN"}`},
+		{name: "zero exponent", money: Money{Minor: 6000, Currency: "JPY"}, want: `{"amount":"6000","currency":"JPY"}`},
+		{name: "three decimals", money: Money{Minor: 5, Currency: "KWD"}, want: `{"amount":"0.005","currency":"KWD"}`},
+		{name: "zero", money: Money{Minor: 0, Currency: "MXN"}, want: `{"amount":"0.00","currency":"MXN"}`},
+		{name: "negative", money: Money{Minor: -1, Currency: "MXN"}, want: `{"amount":"-0.01","currency":"MXN"}`},
+		{name: "unknown currency", money: Money{Minor: 1, Currency: "ABC"}, wantErr: ErrUnknownCurrency},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := json.Marshal(tt.money)
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("MarshalJSON error = %v, want %v", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MarshalJSON error = %v", err)
+			}
+			if string(data) != tt.want {
+				t.Fatalf("MarshalJSON = %s, want %s", data, tt.want)
+			}
+		})
+	}
+}
+
+func TestUnmarshalJSON(t *testing.T) {
+	var got Money
+	if err := json.Unmarshal([]byte(`{"amount":"60.00","currency":"MXN"}`), &got); err != nil {
+		t.Fatalf("UnmarshalJSON error = %v", err)
+	}
+	if got != (Money{Minor: 6000, Currency: "MXN"}) {
+		t.Fatalf("UnmarshalJSON = %+v, want 6000 MXN", got)
+	}
+
+	tests := []struct {
+		name    string
+		body    string
+		wantErr error
+		anyErr  bool
+	}{
+		{name: "number amount", body: `{"amount":60.00,"currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "null amount", body: `{"amount":null,"currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "missing amount", body: `{"currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "missing currency", body: `{"amount":"60.00"}`, wantErr: ErrInvalidAmount},
+		{name: "unknown currency", body: `{"amount":"60.00","currency":"ABC"}`, wantErr: ErrUnknownCurrency},
+		{name: "extra decimals", body: `{"amount":"1.230","currency":"USD"}`, wantErr: ErrInvalidAmount},
+		// encoding/json rejects malformed input before calling UnmarshalJSON,
+		// so the sentinel does not survive this path.
+		{name: "malformed JSON", body: `{"amount":`, anyErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := Money{Minor: 1, Currency: "USD"}
+			err := json.Unmarshal([]byte(tt.body), &m)
+			if tt.anyErr {
+				if err == nil {
+					t.Fatal("UnmarshalJSON accepted malformed JSON")
+				}
+			} else if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("UnmarshalJSON error = %v, want %v", err, tt.wantErr)
+			}
+			if m != (Money{Minor: 1, Currency: "USD"}) {
+				t.Fatalf("UnmarshalJSON mutated the receiver on error: %+v", m)
+			}
+		})
+	}
+}
+
+func TestJSONRoundTrip(t *testing.T) {
+	values := []Money{
+		{Minor: 0, Currency: "MXN"},
+		{Minor: 6000, Currency: "MXN"},
+		{Minor: -1, Currency: "MXN"},
+		{Minor: 6000, Currency: "JPY"},
+		{Minor: 5, Currency: "KWD"},
+		{Minor: math.MinInt64, Currency: "MXN"},
+	}
+	for _, want := range values {
+		data, err := json.Marshal(want)
+		if err != nil {
+			t.Fatalf("MarshalJSON(%+v): %v", want, err)
+		}
+		var got Money
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatalf("UnmarshalJSON(%s): %v", data, err)
+		}
+		if got != want {
+			t.Fatalf("round trip %s = %+v, want %+v", data, got, want)
+		}
+	}
+}

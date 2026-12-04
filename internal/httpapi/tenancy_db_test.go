@@ -75,6 +75,16 @@ func TestTenancyAPIIsolation(t *testing.T) {
 		t.Fatalf("currency update leaked to B: %+v, %v", storedB, err)
 	}
 
+	// Well-formed codes outside the ISO 4217 table are rejected.
+	rec = env.Do(t, env.TokenA, http.MethodPatch, "/v1/organization", map[string]string{"currency": "ZZZ"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown currency update = %d: %s", rec.Code, rec.Body.String())
+	}
+	storedA, err := env.Store.GetOrganization(ctx, env.OrgA)
+	if err != nil || storedA.Currency != "EUR" {
+		t.Fatalf("unknown currency changed A: %+v, %v", storedA, err)
+	}
+
 	// Key listings only contain the authenticated organization's keys.
 	listA := listKeys(t, env, env.TokenA)
 	if len(listA) != 1 || listA[0].ID != env.KeyA.ID {
