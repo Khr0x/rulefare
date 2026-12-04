@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Khr0x/rulefare/internal/money"
 	"github.com/Khr0x/rulefare/internal/postgres"
 )
 
@@ -64,8 +65,8 @@ func NewStore(db *postgres.DB) *Store {
 }
 
 // CreateOrganization inserts an organization and returns its ID. Names are
-// trimmed and currency codes are normalized to uppercase; validation against
-// the full ISO 4217 table belongs to T2.5.
+// trimmed and currency codes are normalized to uppercase and checked against
+// the embedded ISO 4217 table.
 func (s *Store) CreateOrganization(ctx context.Context, name, currency string) (OrgID, error) {
 	name, err := normalizeOrganizationName(name)
 	if err != nil {
@@ -272,22 +273,10 @@ func normalizeOrganizationName(name string) (string, error) {
 
 func normalizeCurrency(currency string) (string, error) {
 	currency = strings.ToUpper(strings.TrimSpace(currency))
-	if !validCurrencyCode(currency) {
-		return "", fmt.Errorf("%w: currency must be a three-letter ISO 4217 code, got %q", ErrInvalidOrganization, currency)
+	if !money.IsCurrency(currency) {
+		return "", fmt.Errorf("%w: currency must be a supported ISO 4217 code, got %q", ErrInvalidOrganization, currency)
 	}
 	return currency, nil
-}
-
-func validCurrencyCode(currency string) bool {
-	if len(currency) != 3 {
-		return false
-	}
-	for _, r := range currency {
-		if r < 'A' || r > 'Z' {
-			return false
-		}
-	}
-	return true
 }
 
 func parseUUID(value string) (string, error) {

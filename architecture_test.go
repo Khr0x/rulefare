@@ -23,11 +23,12 @@ type importRule struct {
 
 // rules is the dependency boundary from the F2 plan: the engine stays
 // independent of the platform, money stays a leaf package, and tenancy talks
-// to PostgreSQL only through internal/postgres.
+// to PostgreSQL only through internal/postgres and validates currencies with
+// the leaf money package.
 var rules = []importRule{
 	{pkg: module + "/engine", allowed: []string{"github.com/google/cel-go/"}},
 	{pkg: module + "/internal/money"},
-	{pkg: module + "/internal/tenancy", allowedModule: []string{module + "/internal/postgres"}},
+	{pkg: module + "/internal/tenancy", allowedModule: []string{module + "/internal/postgres", module + "/internal/money"}},
 }
 
 type listedPackage struct {
@@ -89,11 +90,12 @@ func TestTenancyDependencyBoundary(t *testing.T) {
 		module + "/internal/tenancy": {
 			ImportPath: module + "/internal/tenancy",
 			Imports: []string{
-				"fmt", module + "/internal/postgres", "github.com/jackc/pgx/v5",
+				"fmt", module + "/internal/postgres", module + "/internal/money", "github.com/jackc/pgx/v5",
 			},
 		},
 		"fmt":                         {ImportPath: "fmt", Standard: true},
 		module + "/internal/postgres": {ImportPath: module + "/internal/postgres"},
+		module + "/internal/money":    {ImportPath: module + "/internal/money"},
 		"github.com/jackc/pgx/v5":     {ImportPath: "github.com/jackc/pgx/v5"},
 	}
 	got := violations(packages, rules)
