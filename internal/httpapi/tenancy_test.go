@@ -255,6 +255,7 @@ func TestUpdateOrganizationValidation(t *testing.T) {
 		{name: "null name with valid currency", body: `{"name":null,"currency":"USD"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "null currency with valid name", body: `{"name":"Agencia","currency":null}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "null name only", body: `{"name":null}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "null organization_id", body: `{"name":"Agencia","organization_id":null}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "invalid UTF-8", body: "{\"name\":\"Agencia\xff\"}", wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "NUL overridden by duplicate key", body: `{"name":"A\u0000","name":"B"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "null overridden by duplicate key", body: `{"name":null,"name":"Agencia"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
