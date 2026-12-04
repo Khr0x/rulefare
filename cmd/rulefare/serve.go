@@ -10,6 +10,7 @@ import (
 	"github.com/Khr0x/rulefare/internal/httpapi"
 	"github.com/Khr0x/rulefare/internal/platform"
 	"github.com/Khr0x/rulefare/internal/postgres"
+	"github.com/Khr0x/rulefare/internal/tenancy"
 	"github.com/Khr0x/rulefare/migrations"
 )
 
@@ -52,7 +53,8 @@ func serve(ctx context.Context, args []string, getenv func(string) string, stder
 	logger.Info("migrations applied", "versions", applied)
 
 	logger.Info("listening", "addr", ln.Addr().String())
-	handler := httpapi.NewHandler(logger,
+	store := tenancy.NewStore(postgres.NewDB(pool))
+	handler := httpapi.NewHandler(logger, store,
 		httpapi.Check{Name: "database", Check: pool.Ping},
 		httpapi.Check{Name: "migrations", Check: func(ctx context.Context) error {
 			pending, err := postgres.Pending(ctx, pool, migrations.FS)

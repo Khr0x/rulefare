@@ -48,7 +48,7 @@ The rules engine and its CLI are implemented. The platform starts with PostgreSQ
 | Idle CPU and I/O | Median idle CPU usage of 0.0027%. Zero file or network I/O across 4,100 observed evaluations. [Local system measurements](./propuesta/mvp/benchmarks/2026-09-22/system/README.md) |
 | Runtime and payload limits (T3.9) | Implemented and measured. Resource exhaustion stops the entire evaluation and prevents fallback |
 | Technical corpus (T1.6) | An independent finance-focused reviewer checked 32 cases using snapshots and reversed rule order. Acceptance of real-world rates is tracked separately. [Reviewed cases](./engine/testdata/README.md) |
-| F2 platform | In progress. Includes `rulefare serve` with environment configuration and graceful shutdown (T1.1), an engine dependency boundary enforced by tests (T1.2), PostgreSQL with embedded migrations and an advisory lock (T1.3), structured logs, `X-Request-ID`, `traceparent`, and panic recovery (T1.4), `/healthz` and `/readyz` (T1.5), a distroless image and a local stack with `docker compose up --wait` (T1.6), `organization` and `api_key` migrations (T2.1), the `orgs` and `apikeys` bootstrap CLI (T2.2), and API key authentication with `OrgID` in the request context (T2.3) |
+| F2 platform | In progress. Includes `rulefare serve` with environment configuration and graceful shutdown (T1.1), an engine dependency boundary enforced by tests (T1.2), PostgreSQL with embedded migrations and an advisory lock (T1.3), structured logs, `X-Request-ID`, `traceparent`, and panic recovery (T1.4), `/healthz` and `/readyz` (T1.5), a distroless image and a local stack with `docker compose up --wait` (T1.6), `organization` and `api_key` migrations (T2.1), the `orgs` and `apikeys` bootstrap CLI (T2.2), API key authentication with `OrgID` in the request context (T2.3), and authenticated organization and API key endpoints with a reusable cross-tenant isolation suite and a schema guard (T2.4) |
 | F1 verification | Build, tests, race detection, fuzzing, benchmarks, CPU and I/O measurements, and `govulncheck` completed. [F1 CI run](https://github.com/Khr0x/rulefare/actions/runs/35778045359), [measurement artifacts](https://github.com/Khr0x/rulefare/actions/runs/35778045359#artifacts) |
 
 The engine, documentation, and CI workflow are versioned together. The technical acceptance of F1 is backed by the CI run for merge commit `09ff1e2`. [F1 technical acceptance](./propuesta/mvp/verificacion/2026-09-22/README.md#cierre-técnico-de-f1)
@@ -132,12 +132,27 @@ The `rules` commands run without external services or infrastructure setup and i
 
 ### `rulefare serve`
 
-This command binds the HTTP port, connects to PostgreSQL, applies pending migrations, and then starts serving requests. A database connection or migration failure exits with code `1` before serving requests. The server currently exposes health endpoints. Business endpoints are planned for T2.4. [Database migrations](./migrations/README.md)
+This command binds the HTTP port, connects to PostgreSQL, applies pending migrations, and then starts serving requests. A database connection or migration failure exits with code `1` before serving requests. [Database migrations](./migrations/README.md)
+
+Every `/v1` route requires `Authorization: Bearer <api_key>`. The organization always comes from the key: an `organization_id` in the query or in a `PATCH /v1/organization` body is ignored, and its presence is logged without the value. Path IDs identify the addressed resource. Missing, malformed, unknown, and revoked keys receive the same `401 application/problem+json`. Another organization's resource receives `404`, never `403`, so the API does not disclose that it exists. Create the first key with the bootstrap CLI.
 
 | Route | Purpose | Response |
 |---|---|---|
 | `GET /healthz` | Liveness check for the process itself | `200 {"status":"ok"}` |
 | `GET /readyz` | Readiness check for PostgreSQL connectivity, migration history integrity, and pending migrations, with a 2-second timeout | `200` with `"status":"ready"` or `503` with `"status":"not_ready"`. `checks` reports `ok` or `fail` for each dependency. Failure details go to the log |
+| `GET /v1/organization` | Profile of the authenticated organization | `200 {"id","name","currency","created_at"}` |
+| `PATCH /v1/organization` | Update `name` and/or `currency` | `200` with the updated profile. Unknown fields and empty bodies are rejected with `400` |
+| `GET /v1/api-keys` | List the organization's keys, including revoked ones | `200` with an array of `{"id","prefix","created_at","revoked_at"}` |
+| `POST /v1/api-keys` | Create a key for the authenticated organization | `201` with the key metadata plus `api_key`, the only copy of the secret |
+| `DELETE /v1/api-keys/{id}` | Revoke one of the organization's keys. Idempotent | `204`. A key from another organization is `404` |
+
+```sh
+KEY=rf_... # Output of: rulefare apikeys create --org <org_id>
+curl -s -H "Authorization: Bearer $KEY" localhost:8080/v1/organization
+curl -s -H "Authorization: Bearer $KEY" localhost:8080/v1/api-keys
+curl -s -X POST -H "Authorization: Bearer $KEY" localhost:8080/v1/api-keys
+curl -s -X DELETE -H "Authorization: Bearer $KEY" localhost:8080/v1/api-keys/<key_id>
+```
 
 Successful probes are logged at `DEBUG`. Failed `/readyz` requests are logged at `WARN`. The server takes its configuration from environment variables. Invalid values stop startup with exit code `1` and a log entry naming the affected variables.
 

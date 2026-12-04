@@ -20,7 +20,7 @@ func serveOnce(t *testing.T, method, path string, checks ...Check) (*httptest.Re
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	rec := httptest.NewRecorder()
-	NewHandler(logger, checks...).ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	NewHandler(logger, nil, checks...).ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 	var body map[string]any
 	if method != "HEAD" && rec.Code != http.StatusMethodNotAllowed {
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
