@@ -256,6 +256,9 @@ func TestUpdateOrganizationValidation(t *testing.T) {
 		{name: "null name only", body: `{"name":null}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "invalid UTF-8", body: "{\"name\":\"Agencia\xff\"}", wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "NUL overridden by duplicate key", body: `{"name":"A\u0000","name":"B"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "null overridden by duplicate key", body: `{"name":null,"name":"Agencia"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "wrong type overridden by duplicate key", body: `{"name":42,"name":"Agencia"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "case-insensitive duplicate key", body: `{"name":null,"Name":"Agencia"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "NUL after huge number", body: `{"organization_id":[1e400,"\u0000"],"name":"Nombre nuevo"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "wrong content type", body: `{"name":"A"}`, contentType: "text/plain", wantStatus: http.StatusUnsupportedMediaType, wantCode: "UNSUPPORTED_MEDIA_TYPE"},
 	}

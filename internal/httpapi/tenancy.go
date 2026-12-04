@@ -300,10 +300,10 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 			"invalid JSON body", requestID)
 		return false
 	}
-	// Walk every string before decoding. encoding/json silently keeps the last
-	// value of a duplicate key, so a NUL in an overwritten value would
-	// otherwise reach PostgreSQL as a 500.
-	if containsNULString(data) {
+	// encoding/json silently keeps the last value of a duplicate key. Reject
+	// duplicates before a valid value can hide an invalid one, then walk every
+	// string so a NUL cannot reach PostgreSQL as a 500.
+	if containsDuplicateKeys(data) || containsNULString(data) {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
 		return false
@@ -323,6 +323,57 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	return true
+}
+
+// containsDuplicateKeys walks every object because encoding/json keeps only
+// the last value of a repeated key. Keys are compared case-insensitively,
+// matching encoding/json's struct-field matching.
+func containsDuplicateKeys(data []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return scanDuplicateObjects(decoder)
+}
+
+func scanDuplicateObjects(decoder *json.Decoder) bool {
+	token, err := decoder.Token()
+	if err != nil {
+		return false // The real decoder reports malformed JSON.
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return false
+	}
+	switch delim {
+	case '{':
+		seen := map[string]struct{}{}
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return false
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return false
+			}
+			canonical := strings.ToLower(key)
+			if _, duplicate := seen[canonical]; duplicate {
+				return true
+			}
+			seen[canonical] = struct{}{}
+			if scanDuplicateObjects(decoder) {
+				return true
+			}
+		}
+		_, _ = decoder.Token() // closing '}'
+	case '[':
+		for decoder.More() {
+			if scanDuplicateObjects(decoder) {
+				return true
+			}
+		}
+		_, _ = decoder.Token() // closing ']'
+	}
+	return false
 }
 
 func containsNULString(data []byte) bool {
