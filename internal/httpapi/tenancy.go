@@ -278,6 +278,11 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 			"Unsupported Media Type", "Content-Type must be a single application/json value", requestID)
 		return false
 	}
+	if hasExtendedContentTypeParam(contentTypes[0]) {
+		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
+			"Unsupported Media Type", "Content-Type must not use extended parameters", requestID)
+		return false
+	}
 	mediaType, params, err := mime.ParseMediaType(contentTypes[0])
 	if err != nil || mediaType != "application/json" {
 		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
@@ -419,6 +424,17 @@ func containsNULString(data []byte) (bool, error) {
 			return true, nil
 		}
 	}
+}
+
+func hasExtendedContentTypeParam(contentType string) bool {
+	parts := strings.Split(contentType, ";")
+	for _, part := range parts[1:] {
+		name, _, _ := strings.Cut(strings.TrimSpace(part), "=")
+		if strings.HasSuffix(name, "*") {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, body any) {
