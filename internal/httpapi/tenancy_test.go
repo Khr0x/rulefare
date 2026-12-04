@@ -112,6 +112,10 @@ func TestTenancyRoutesRequireAPIKey(t *testing.T) {
 
 	routes := []struct{ method, path string }{
 		{http.MethodGet, "/v1"},
+		{http.MethodGet, "/v1/"},
+		{http.MethodGet, "/v1//organization"},
+		{http.MethodGet, "//v1/organization"},
+		{http.MethodGet, "/v1/../v1/organization"},
 		{http.MethodGet, "/v1/organization"},
 		{http.MethodPatch, "/v1/organization"},
 		{http.MethodGet, "/v1/api-keys"},
@@ -206,6 +210,7 @@ func TestUpdateOrganizationValidation(t *testing.T) {
 		{name: "malformed JSON", body: `{"name":`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "extra JSON document", body: `{"name":"A"} {"name":"B"}`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "null body", body: `null`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
+		{name: "invalid UTF-8", body: "{\"name\":\"Agencia\xff\"}", wantStatus: http.StatusBadRequest, wantCode: "INVALID_REQUEST"},
 		{name: "wrong content type", body: `{"name":"A"}`, contentType: "text/plain", wantStatus: http.StatusUnsupportedMediaType, wantCode: "UNSUPPORTED_MEDIA_TYPE"},
 	}
 	for _, tc := range cases {

@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path"
+	"strings"
 	"time"
 )
 
@@ -20,14 +22,31 @@ func NewHandler(logger *slog.Logger, store TenancyStore, checks ...Check) http.H
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz)
 	mux.HandleFunc("GET /readyz", readyz(checks))
+	handler := http.Handler(mux)
 	if store != nil {
 		// Register the bare prefix too: ServeMux would otherwise redirect
-		// /v1 to /v1/ before RequireAPIKey can return the uniform 401.
-		routes := RequireAPIKey(store, tenancyRoutes(store))
+		// /v1 to /v1/ before authentication.
+		routes := tenancyRoutes(store)
 		mux.Handle("/v1", routes)
 		mux.Handle("/v1/", routes)
+		handler = requireAPIKeyForV1(store, handler)
 	}
-	return observe(logger, mux)
+	return observe(logger, handler)
+}
+
+// requireAPIKeyForV1 authenticates every path that normalizes to /v1 or
+// /v1/... before ServeMux cleans or redirects it. Without this guard, paths
+// such as /v1//organization would receive a 307 without a credential.
+func requireAPIKeyForV1(auth APIKeyAuthenticator, next http.Handler) http.Handler {
+	protected := RequireAPIKey(auth, next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleaned := path.Clean(r.URL.Path)
+		if cleaned == "/v1" || strings.HasPrefix(cleaned, "/v1/") {
+			protected.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Serve runs h on ln until ctx is cancelled, then stops accepting

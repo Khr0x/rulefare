@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Khr0x/rulefare/internal/tenancy"
 )
@@ -215,15 +217,29 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(dst); err != nil {
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeProblemDetail(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE",
 				"Payload Too Large", "request body exceeds the allowed size", requestID)
 			return false
 		}
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"invalid JSON body", requestID)
+		return false
+	}
+	// encoding/json replaces invalid UTF-8 with U+FFFD instead of failing.
+	// Reject it so a malformed body cannot silently change the stored name.
+	if !utf8.Valid(data) {
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"invalid JSON body", requestID)
+		return false
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
 		return false
