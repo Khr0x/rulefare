@@ -347,35 +347,51 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) ([]byte, bool) 
 	return data, true
 }
 
-// hasTopLevelKey reports whether data is a JSON object with a top-level key
-// matching name case-insensitively. It is used to log ignored tenant selectors
-// even when strict decoding fails for another field.
+// hasTopLevelKey reports whether data contains name as a top-level object key.
+// It scans bytes instead of parsing JSON so a malformed value for an earlier
+// field cannot hide an ignored tenant selector. This is best effort: the body
+// is still rejected by the strict decoder.
 func hasTopLevelKey(data []byte, name string) bool {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	token, err := decoder.Token()
-	if err != nil {
-		return false
-	}
-	delim, ok := token.(json.Delim)
-	if !ok || delim != '{' {
-		return false
-	}
-	for decoder.More() {
-		keyToken, err := decoder.Token()
-		if err != nil {
-			return false
+	depth := 0
+	inString := false
+	escaped := false
+	expectingKey := false
+	keyStart := 0
+	for i, c := range data {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+				if depth == 1 && expectingKey && asciiEqualFold(string(data[keyStart:i]), name) {
+					return true
+				}
+				expectingKey = false
+			}
+			continue
 		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return false
-		}
-		if asciiEqualFold(key, name) {
-			return true
-		}
-		var value json.RawMessage
-		if err := decoder.Decode(&value); err != nil {
-			return false
+		switch c {
+		case '"':
+			inString = true
+			keyStart = i + 1
+		case '{':
+			depth++
+			if depth == 1 {
+				expectingKey = true
+			}
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 1 {
+				expectingKey = true
+			}
 		}
 	}
 	return false

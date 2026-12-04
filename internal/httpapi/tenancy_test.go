@@ -346,7 +346,7 @@ func TestUpdateOrganizationLogsNullOrganizationID(t *testing.T) {
 	}
 }
 
-func TestUpdateOrganizationLogsOrganizationIDWithUnknownField(t *testing.T) {
+func TestUpdateOrganizationLogsOrganizationIDWithInvalidBody(t *testing.T) {
 	const orgA tenancy.OrgID = "org-a"
 	store := &fakeTenancyStore{
 		authenticate: func(_ context.Context, _ string) (tenancy.OrgID, error) { return orgA, nil },
@@ -357,16 +357,22 @@ func TestUpdateOrganizationLogsOrganizationIDWithUnknownField(t *testing.T) {
 	}
 	handler, logs := testTenancyHandler(t, store)
 
-	rec, _ := doTenancyRequest(t, handler, testToken, http.MethodPatch, "/v1/organization",
-		`{"organization_id":null,"campo_desconocido":true}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	for _, body := range []string{
+		`{"organization_id":null,"campo_desconocido":true}`,
+		`{"name":[1 2],"organization_id":"otra-org"}`,
+	} {
+		rec, _ := doTenancyRequest(t, handler, testToken, http.MethodPatch, "/v1/organization", body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("body %s: status = %d, want 400: %s", body, rec.Code, rec.Body.String())
+		}
 	}
 	if !strings.Contains(logs.String(), "ignoring organization_id from request body") {
 		t.Fatalf("organization_id was not logged before the decode error: %s", logs.String())
 	}
-	if strings.Contains(logs.String(), "null") {
-		t.Fatalf("logs leak the organization_id value: %s", logs.String())
+	for _, value := range []string{"null", "otra-org"} {
+		if strings.Contains(logs.String(), value) {
+			t.Fatalf("logs leak the organization_id value %q: %s", value, logs.String())
+		}
 	}
 }
 
