@@ -87,11 +87,18 @@ func TestOrganizationUpdateValidation(t *testing.T) {
 
 	blank := "   "
 	short := "MX"
+	nul := "Agencia\x00"
 	if _, err := store.UpdateOrganization(ctx, org, tenancy.OrganizationUpdate{}); !errors.Is(err, tenancy.ErrInvalidOrganization) {
 		t.Fatalf("empty update error = %v, want ErrInvalidOrganization", err)
 	}
 	if _, err := store.UpdateOrganization(ctx, org, tenancy.OrganizationUpdate{Name: &blank}); !errors.Is(err, tenancy.ErrInvalidOrganization) {
 		t.Fatalf("blank name error = %v, want ErrInvalidOrganization", err)
+	}
+	if _, err := store.UpdateOrganization(ctx, org, tenancy.OrganizationUpdate{Name: &nul}); !errors.Is(err, tenancy.ErrInvalidOrganization) {
+		t.Fatalf("NUL name error = %v, want ErrInvalidOrganization", err)
+	}
+	if _, err := store.CreateOrganization(ctx, nul, "MXN"); !errors.Is(err, tenancy.ErrInvalidOrganization) {
+		t.Fatalf("NUL create error = %v, want ErrInvalidOrganization", err)
 	}
 	if _, err := store.UpdateOrganization(ctx, org, tenancy.OrganizationUpdate{Currency: &short}); !errors.Is(err, tenancy.ErrInvalidOrganization) {
 		t.Fatalf("invalid currency error = %v, want ErrInvalidOrganization", err)

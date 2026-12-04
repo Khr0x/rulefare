@@ -111,6 +111,7 @@ func TestTenancyRoutesRequireAPIKey(t *testing.T) {
 	handler, _ := testTenancyHandler(t, store)
 
 	routes := []struct{ method, path string }{
+		{http.MethodGet, "/v1"},
 		{http.MethodGet, "/v1/organization"},
 		{http.MethodPatch, "/v1/organization"},
 		{http.MethodGet, "/v1/api-keys"},

@@ -21,7 +21,11 @@ func NewHandler(logger *slog.Logger, store TenancyStore, checks ...Check) http.H
 	mux.HandleFunc("GET /healthz", healthz)
 	mux.HandleFunc("GET /readyz", readyz(checks))
 	if store != nil {
-		mux.Handle("/v1/", RequireAPIKey(store, tenancyRoutes(store)))
+		// Register the bare prefix too: ServeMux would otherwise redirect
+		// /v1 to /v1/ before RequireAPIKey can return the uniform 401.
+		routes := RequireAPIKey(store, tenancyRoutes(store))
+		mux.Handle("/v1", routes)
+		mux.Handle("/v1/", routes)
 	}
 	return observe(logger, mux)
 }

@@ -262,6 +262,11 @@ func normalizeOrganizationName(name string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("%w: organization name is required", ErrInvalidOrganization)
 	}
+	if strings.ContainsRune(name, '\x00') {
+		// PostgreSQL TEXT rejects NUL, so catch it as input validation
+		// instead of surfacing a database error as a 500.
+		return "", fmt.Errorf("%w: organization name must not contain NUL", ErrInvalidOrganization)
+	}
 	return name, nil
 }
 
