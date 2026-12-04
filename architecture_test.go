@@ -1,16 +1,20 @@
 package rulefare_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
+	pathpkg "path"
 	"slices"
 	"strings"
 	"testing"
@@ -42,6 +46,7 @@ type listedPackage struct {
 	ImportPath string
 	Imports    []string
 	Standard   bool
+	Export     string
 }
 
 func TestDependencyBoundaries(t *testing.T) {
@@ -112,10 +117,12 @@ func TestTenancyDependencyBoundary(t *testing.T) {
 	}
 }
 
-// TestNoFloatingPointInInternal walks the AST of production files under
-// internal/ and fails on float32 or float64. Money stays in exact integer minor
-// units; there is no exception list that could hide a new use. Test files are
-// skipped because decoding JSON numbers into float64 is legitimate there.
+// TestNoFloatingPointInInternal type-checks the production packages under
+// internal/ and fails when any expression or declaration has effective type
+// float32 or float64, including inferred types such as `var x = 0.1` or
+// `math.Sqrt(2)`. Money stays in exact integer minor units; there is no
+// exception list that could hide a new use. Test files are skipped because
+// decoding JSON numbers into float64 is legitimate there.
 func TestNoFloatingPointInInternal(t *testing.T) {
 	found, err := floatViolations(os.DirFS("."), "internal")
 	if err != nil {
@@ -134,9 +141,9 @@ func TestFloatGuardDetectsViolations(t *testing.T) {
 		"internal/money/money_test.go": {
 			Data: []byte("package money\n\nvar ignored float64\n"),
 		},
-		// Every occurrence in one file must be reported, not just the first.
+		// Inferred types count: neither line mentions a float type.
 		"internal/httpapi/middleware.go": {
-			Data: []byte("package httpapi\n\nvar duration = float64(1)\nvar saldo float64\n"),
+			Data: []byte("package httpapi\n\nimport \"math\"\n\nvar duration = float64(1)\nvar saldo = 0.1\nvar tasa = math.Sqrt(2)\nvar explicito float64\n"),
 		},
 	}
 
@@ -145,8 +152,10 @@ func TestFloatGuardDetectsViolations(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"internal/httpapi/middleware.go:3: float64",
-		"internal/httpapi/middleware.go:4: float64",
+		"internal/httpapi/middleware.go:5: float64",
+		"internal/httpapi/middleware.go:6: float64",
+		"internal/httpapi/middleware.go:7: float64",
+		"internal/httpapi/middleware.go:8: float64",
 		"internal/money/money.go:4: float64",
 		"internal/money/money.go:5: float32",
 	}
@@ -155,8 +164,11 @@ func TestFloatGuardDetectsViolations(t *testing.T) {
 	}
 }
 
+// floatViolations parses and type-checks every production package under root.
+// go/types is required because Go infers float64 for expressions such as
+// `var saldo = 0.1` or `math.Sqrt(2)`, which contain no float identifier.
 func floatViolations(fsys fs.FS, root string) ([]string, error) {
-	var found []string
+	groups := map[string][]string{}
 	err := fs.WalkDir(fsys, root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -164,27 +176,133 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
-		src, err := fs.ReadFile(fsys, path)
-		if err != nil {
-			return err
-		}
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
-		if err != nil {
-			return err
-		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			ident, ok := node.(*ast.Ident)
-			if !ok || (ident.Name != "float32" && ident.Name != "float64") {
-				return true
-			}
-			found = append(found, fmt.Sprintf("%s:%d: %s", path, fset.Position(ident.Pos()).Line, ident.Name))
-			return true
-		})
+		dir := pathpkg.Dir(path)
+		groups[dir] = append(groups[dir], path)
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	if len(groups) == 0 {
+		return nil, fmt.Errorf("no production Go files under %s", root)
+	}
+
+	fset := token.NewFileSet()
+	imp, err := moduleImporter(fset)
+	if err != nil {
+		return nil, err
+	}
+
+	var found []string
+	seen := map[string]bool{}
+	dirs := make([]string, 0, len(groups))
+	for dir := range groups {
+		dirs = append(dirs, dir)
+	}
+	slices.Sort(dirs)
+	for _, dir := range dirs {
+		paths := groups[dir]
+		slices.Sort(paths)
+		files := make([]*ast.File, 0, len(paths))
+		for _, path := range paths {
+			src, err := fs.ReadFile(fsys, path)
+			if err != nil {
+				return nil, err
+			}
+			file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, file)
+		}
+		info := &types.Info{
+			Types: make(map[ast.Expr]types.TypeAndValue),
+			Defs:  make(map[*ast.Ident]types.Object),
+		}
+		conf := types.Config{Importer: imp}
+		if _, err := conf.Check(module+"/"+dir, fset, files, info); err != nil {
+			return nil, fmt.Errorf("type-check %s: %w", dir, err)
+		}
+		for expr, tv := range info.Types {
+			if name, ok := floatTypeName(tv.Type); ok {
+				addFloatViolation(seen, &found, fset, expr.Pos(), name)
+			}
+		}
+		for _, obj := range info.Defs {
+			if obj == nil {
+				continue
+			}
+			if name, ok := floatTypeName(obj.Type()); ok {
+				addFloatViolation(seen, &found, fset, obj.Pos(), name)
+			}
+		}
+	}
 	slices.Sort(found)
-	return found, err
+	return found, nil
+}
+
+// moduleImporter builds a gc importer from the export data produced by the go
+// command. importer.Default cannot resolve module dependencies, so the export
+// files are collected with `go list -export`.
+func moduleImporter(fset *token.FileSet) (types.Importer, error) {
+	out, err := exec.Command("go", "list", "-export", "-deps", "-json", "./...").Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return nil, fmt.Errorf("go list -export: %w\n%s", err, exitErr.Stderr)
+		}
+		return nil, fmt.Errorf("go list -export: %w", err)
+	}
+	exports := map[string]string{}
+	decoder := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var p listedPackage
+		if err := decoder.Decode(&p); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return nil, fmt.Errorf("decode go list output: %w", err)
+		}
+		if p.Export != "" {
+			exports[p.ImportPath] = p.Export
+		}
+	}
+	return importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+		export, ok := exports[path]
+		if !ok {
+			return nil, fmt.Errorf("no export data for %q", path)
+		}
+		return os.Open(export)
+	}), nil
+}
+
+func floatTypeName(t types.Type) (string, bool) {
+	if t == nil {
+		return "", false
+	}
+	basic, ok := t.Underlying().(*types.Basic)
+	if !ok {
+		return "", false
+	}
+	switch basic.Kind() {
+	case types.Float32:
+		return "float32", true
+	case types.Float64, types.UntypedFloat:
+		return "float64", true
+	}
+	return "", false
+}
+
+func addFloatViolation(seen map[string]bool, found *[]string, fset *token.FileSet, pos token.Pos, name string) {
+	if !pos.IsValid() {
+		return
+	}
+	position := fset.Position(pos)
+	violation := fmt.Sprintf("%s:%d: %s", position.Filename, position.Line, name)
+	if seen[violation] {
+		return
+	}
+	seen[violation] = true
+	*found = append(*found, violation)
 }
 
 func violations(packages map[string]listedPackage, rules []importRule) []string {

@@ -45,7 +45,7 @@ func TestRequireAPIKey(t *testing.T) {
 	if received != testToken || gotOrg != "org-1" {
 		t.Fatalf("authenticator got %q, context org %q", received, gotOrg)
 	}
-	if entry := accessLog(t, lines); entry["status"] != 204.0 {
+	if entry := accessLog(t, lines); logInt(t, entry, "status") != 204 {
 		t.Fatalf("access log = %v", entry)
 	}
 }
@@ -105,7 +105,7 @@ func TestRequireAPIKeyUniformUnauthorized(t *testing.T) {
 			if strings.Contains(rec.Body.String(), testToken) {
 				t.Fatal("401 body leaks the token")
 			}
-			if entry := accessLog(t, lines); entry["status"] != 401.0 {
+			if entry := accessLog(t, lines); logInt(t, entry, "status") != 401 {
 				t.Fatalf("access log = %v", entry)
 			}
 			raw, _ := json.Marshal(lines)
@@ -186,7 +186,7 @@ func TestRequireAPIKeyInternalError(t *testing.T) {
 		t.Fatalf("logs leak the credential: %s", raw)
 	}
 	entry := accessLog(t, lines)
-	if entry["status"] != 500.0 || entry["level"] != "ERROR" {
+	if logInt(t, entry, "status") != 500 || entry["level"] != "ERROR" {
 		t.Fatalf("access log = %v", entry)
 	}
 }

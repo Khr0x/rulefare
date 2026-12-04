@@ -109,7 +109,8 @@ func TestBusinessTablesHaveOrganizationID(t *testing.T) {
 
 // TestSchemaHasNoFloatingPointColumns is the database half of the anti-float
 // guard. Money is stored as BIGINT minor units, so REAL and DOUBLE PRECISION
-// must not appear in any table, including those added by later phases.
+// must not appear in any table, including inside arrays, even in tables added
+// by later phases.
 func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
 	pool := pgtest.Schema(t)
 	ctx := context.Background()
@@ -119,11 +120,18 @@ func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
 
 	floating := func() []string {
 		rows, err := pool.Query(ctx, `
-			SELECT table_name || '.' || column_name || ' ' || data_type
-			FROM information_schema.columns
-			WHERE table_schema = current_schema()
-			  AND data_type IN ('real', 'double precision')
-			ORDER BY table_name, column_name`)
+			SELECT c.table_name || '.' || c.column_name || ' ' || COALESCE(e.data_type, c.data_type)
+			FROM information_schema.columns c
+			LEFT JOIN information_schema.element_types e
+			  ON e.object_catalog = c.table_catalog
+			 AND e.object_schema = c.table_schema
+			 AND e.object_name = c.table_name
+			 AND e.object_type = 'TABLE'
+			 AND e.collection_type_identifier = c.dtd_identifier
+			WHERE c.table_schema = current_schema()
+			  AND (c.data_type IN ('real', 'double precision')
+			    OR e.data_type IN ('real', 'double precision'))
+			ORDER BY c.table_name, c.column_name`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -158,15 +166,22 @@ func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
 		t.Fatalf("schema has floating-point columns: %v", got)
 	}
 
-	// Prove the guard fails for floating-point columns.
+	// Prove the guard fails for scalar and array floating-point columns.
 	if _, err := pool.Exec(ctx, `
 		CREATE TABLE floating_point_probe (
-			amount DOUBLE PRECISION,
-			ratio  REAL
+			amount  DOUBLE PRECISION,
+			amounts DOUBLE PRECISION[],
+			ratio   REAL,
+			ratios  REAL[]
 		)`); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"floating_point_probe.amount double precision", "floating_point_probe.ratio real"}
+	want := []string{
+		"floating_point_probe.amount double precision",
+		"floating_point_probe.amounts double precision",
+		"floating_point_probe.ratio real",
+		"floating_point_probe.ratios real",
+	}
 	if got := floating(); !slices.Equal(got, want) {
 		t.Fatalf("anti-float guard found %v, want %v", got, want)
 	}
