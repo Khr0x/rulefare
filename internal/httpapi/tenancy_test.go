@@ -121,6 +121,7 @@ func TestTenancyRoutesRequireAPIKey(t *testing.T) {
 		{http.MethodGet, "/%76%31/organization"},
 		{http.MethodGet, "/v1/organization"},
 		{http.MethodConnect, "/v1/../organization"},
+		{http.MethodConnect, "/%76%31/../organization"},
 		{http.MethodPatch, "/v1/organization"},
 		{http.MethodGet, "/v1/api-keys"},
 		{http.MethodPost, "/v1/api-keys"},
