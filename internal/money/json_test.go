@@ -76,6 +76,9 @@ func TestUnmarshalJSON(t *testing.T) {
 		{name: "large amount array", body: `{"amount":` + largeArray + `,"currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		{name: "huge amount number", body: `{"amount":` + strings.Repeat("9", 1<<20) + `,"currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		{name: "huge amount string", body: `{"amount":"` + strings.Repeat("9", 1<<20) + `","currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "huge root number", body: strings.Repeat("9", 1<<20), wantErr: ErrInvalidAmount},
+		{name: "huge root string", body: `"` + strings.Repeat("9", 1<<20) + `"`, wantErr: ErrInvalidAmount},
+		{name: "huge key", body: `{"` + strings.Repeat("k", 1<<20) + `":"1.00","currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		// encoding/json rejects malformed input before calling UnmarshalJSON,
 		// so the sentinel does not survive this path.
 		{name: "malformed JSON", body: `{"amount":`, anyErr: true},
@@ -96,6 +99,17 @@ func TestUnmarshalJSON(t *testing.T) {
 				t.Fatalf("UnmarshalJSON mutated the receiver on error: %+v", m)
 			}
 		})
+	}
+}
+
+func TestUnmarshalJSONRejectsTrailingScalar(t *testing.T) {
+	var m Money
+	body := []byte(`{"amount":"1.00","currency":"MXN"} ` + strings.Repeat("9", 1<<20))
+	if err := m.UnmarshalJSON(body); !errors.Is(err, ErrInvalidAmount) {
+		t.Fatalf("trailing scalar error = %v, want ErrInvalidAmount", err)
+	}
+	if m != (Money{}) {
+		t.Fatalf("trailing scalar mutated the receiver: %+v", m)
 	}
 }
 
