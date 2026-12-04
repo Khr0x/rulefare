@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -40,13 +41,29 @@ func NewHandler(logger *slog.Logger, store TenancyStore, checks ...Check) http.H
 func requireAPIKeyForV1(auth APIKeyAuthenticator, next http.Handler) http.Handler {
 	protected := RequireAPIKey(auth, next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cleaned := path.Clean(r.URL.Path)
-		if cleaned == "/v1" || strings.HasPrefix(cleaned, "/v1/") {
+		if isV1Path(r.URL) {
 			protected.ServeHTTP(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// isV1Path reports whether ServeMux could resolve u to /v1 or /v1/... . It
+// checks the decoded path and the escaped path, because ServeMux cleans and
+// matches the escaped form. The first escaped segment is unescaped because
+// ServeMux matches patterns against unescaped segments.
+func isV1Path(u *url.URL) bool {
+	if cleaned := path.Clean(u.Path); cleaned == "/v1" || strings.HasPrefix(cleaned, "/v1/") {
+		return true
+	}
+	escaped := path.Clean(u.EscapedPath())
+	if escaped == "/v1" || strings.HasPrefix(escaped, "/v1/") {
+		return true
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(escaped, "/"), "/")
+	first, err := url.PathUnescape(first)
+	return err == nil && first == "v1"
 }
 
 // Serve runs h on ln until ctx is cancelled, then stops accepting
