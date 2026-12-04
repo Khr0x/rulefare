@@ -56,8 +56,8 @@ type createdAPIKeyResponse struct {
 }
 
 type updateOrganizationRequest struct {
-	Name     *string `json:"name"`
-	Currency *string `json:"currency"`
+	Name     json.RawMessage `json:"name"`
+	Currency json.RawMessage `json:"currency"`
 	// OrganizationID is accepted only to be ignored. The tenant always comes
 	// from the authenticated key; the field never reaches the store.
 	OrganizationID json.RawMessage `json:"organization_id"`
@@ -128,15 +128,27 @@ func (h *tenancyHandlers) updateOrganization(w http.ResponseWriter, r *http.Requ
 		// Never log the value: it is untrusted input and may be personal data.
 		Logger(r.Context()).Warn("ignoring organization_id from request body")
 	}
-	if body.Name == nil && body.Currency == nil {
+	name, err := optionalString(body.Name)
+	if err != nil {
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"name must be a string", RequestID(r.Context()))
+		return
+	}
+	currency, err := optionalString(body.Currency)
+	if err != nil {
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"currency must be a string", RequestID(r.Context()))
+		return
+	}
+	if name == nil && currency == nil {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"at least one of name or currency is required", RequestID(r.Context()))
 		return
 	}
 
 	org, err := h.store.UpdateOrganization(r.Context(), orgID, tenancy.OrganizationUpdate{
-		Name:     body.Name,
-		Currency: body.Currency,
+		Name:     name,
+		Currency: currency,
 	})
 	if err != nil {
 		h.writeTenancyError(w, r, "update organization", err)
@@ -215,6 +227,22 @@ func authenticatedOrg(w http.ResponseWriter, r *http.Request) (tenancy.OrgID, bo
 		return "", false
 	}
 	return orgID, true
+}
+
+// optionalString distinguishes an omitted field (nil, nil) from a JSON null or
+// a value of the wrong type (nil, error).
+func optionalString(raw json.RawMessage) (*string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, errors.New("null is not a string")
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, err
+	}
+	return &value, nil
 }
 
 func newOrganizationResponse(org tenancy.Organization) organizationResponse {
