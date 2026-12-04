@@ -2,6 +2,7 @@ package rulefare_test
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -141,9 +142,10 @@ func TestFloatGuardDetectsViolations(t *testing.T) {
 		"internal/money/money_test.go": {
 			Data: []byte("package money\n\nvar ignored float64\n"),
 		},
-		// Inferred types count: neither line mentions a float type.
+		// Inferred types and tuple results count: none of these lines writes a
+		// float type, and ParseFloat returns (float64, error).
 		"internal/httpapi/middleware.go": {
-			Data: []byte("package httpapi\n\nimport \"math\"\n\nvar duration = float64(1)\nvar saldo = 0.1\nvar tasa = math.Sqrt(2)\nvar explicito float64\n"),
+			Data: []byte("package httpapi\n\nimport (\n\t\"fmt\"\n\t\"math\"\n\t\"strconv\"\n)\n\nvar duration = float64(1)\nvar saldo = 0.1\nvar tasa = math.Sqrt(2)\nvar explicito float64\nvar tuple = fmt.Sprint(strconv.ParseFloat(\"1\", 64))\n"),
 		},
 	}
 
@@ -152,10 +154,11 @@ func TestFloatGuardDetectsViolations(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"internal/httpapi/middleware.go:5: float64",
-		"internal/httpapi/middleware.go:6: float64",
-		"internal/httpapi/middleware.go:7: float64",
-		"internal/httpapi/middleware.go:8: float64",
+		"internal/httpapi/middleware.go:9: float64",
+		"internal/httpapi/middleware.go:10: float64",
+		"internal/httpapi/middleware.go:11: float64",
+		"internal/httpapi/middleware.go:12: float64",
+		"internal/httpapi/middleware.go:13: float64",
 		"internal/money/money.go:4: float64",
 		"internal/money/money.go:5: float32",
 	}
@@ -193,8 +196,8 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		return nil, err
 	}
 
-	var found []string
-	seen := map[string]bool{}
+	var found []floatViolation
+	seen := map[floatViolation]bool{}
 	dirs := make([]string, 0, len(groups))
 	for dir := range groups {
 		dirs = append(dirs, dir)
@@ -224,7 +227,7 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 			return nil, fmt.Errorf("type-check %s: %w", dir, err)
 		}
 		for expr, tv := range info.Types {
-			if name, ok := floatTypeName(tv.Type); ok {
+			for _, name := range floatTypeNames(tv.Type) {
 				addFloatViolation(seen, &found, fset, expr.Pos(), name)
 			}
 		}
@@ -232,13 +235,25 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 			if obj == nil {
 				continue
 			}
-			if name, ok := floatTypeName(obj.Type()); ok {
+			for _, name := range floatTypeNames(obj.Type()) {
 				addFloatViolation(seen, &found, fset, obj.Pos(), name)
 			}
 		}
 	}
-	slices.Sort(found)
-	return found, nil
+	slices.SortFunc(found, func(a, b floatViolation) int {
+		if c := strings.Compare(a.file, b.file); c != 0 {
+			return c
+		}
+		if a.line != b.line {
+			return cmp.Compare(a.line, b.line)
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	violations := make([]string, len(found))
+	for i, v := range found {
+		violations[i] = v.String()
+	}
+	return violations, nil
 }
 
 // moduleImporter builds a gc importer from the export data produced by the go
@@ -275,29 +290,49 @@ func moduleImporter(fset *token.FileSet) (types.Importer, error) {
 	}), nil
 }
 
-func floatTypeName(t types.Type) (string, bool) {
+// floatTypeNames returns float32/float64 for a type and for every component of
+// a multi-value tuple, so `fmt.Sprint(strconv.ParseFloat("1", 64))` cannot hide
+// its float result.
+func floatTypeNames(t types.Type) []string {
 	if t == nil {
-		return "", false
+		return nil
+	}
+	if tuple, ok := t.(*types.Tuple); ok {
+		var names []string
+		for i := 0; i < tuple.Len(); i++ {
+			names = append(names, floatTypeNames(tuple.At(i).Type())...)
+		}
+		return names
 	}
 	basic, ok := t.Underlying().(*types.Basic)
 	if !ok {
-		return "", false
+		return nil
 	}
 	switch basic.Kind() {
 	case types.Float32:
-		return "float32", true
+		return []string{"float32"}
 	case types.Float64, types.UntypedFloat:
-		return "float64", true
+		return []string{"float64"}
 	}
-	return "", false
+	return nil
 }
 
-func addFloatViolation(seen map[string]bool, found *[]string, fset *token.FileSet, pos token.Pos, name string) {
+type floatViolation struct {
+	file string
+	line int
+	name string
+}
+
+func (v floatViolation) String() string {
+	return fmt.Sprintf("%s:%d: %s", v.file, v.line, v.name)
+}
+
+func addFloatViolation(seen map[floatViolation]bool, found *[]floatViolation, fset *token.FileSet, pos token.Pos, name string) {
 	if !pos.IsValid() {
 		return
 	}
 	position := fset.Position(pos)
-	violation := fmt.Sprintf("%s:%d: %s", position.Filename, position.Line, name)
+	violation := floatViolation{file: position.Filename, line: position.Line, name: name}
 	if seen[violation] {
 		return
 	}
