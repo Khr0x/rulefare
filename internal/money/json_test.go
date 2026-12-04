@@ -65,6 +65,8 @@ func TestUnmarshalJSON(t *testing.T) {
 		{name: "missing amount", body: `{"currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		{name: "missing currency", body: `{"amount":"60.00"}`, wantErr: ErrInvalidAmount},
 		{name: "unknown currency", body: `{"amount":"60.00","currency":"ABC"}`, wantErr: ErrUnknownCurrency},
+		{name: "oversized currency", body: `{"amount":"1.00","currency":"USDX"}`, wantErr: ErrUnknownCurrency},
+		{name: "escaped oversized currency", body: `{"amount":"1.00","currency":"\u0055\u0053\u0044\u0058"}`, wantErr: ErrUnknownCurrency},
 		{name: "extra decimals", body: `{"amount":"1.230","currency":"USD"}`, wantErr: ErrInvalidAmount},
 		{name: "duplicate amount", body: `{"amount":"100.00","amount":"1.00","currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		{name: "duplicate currency", body: `{"amount":"1.00","currency":"MXN","currency":"USD"}`, wantErr: ErrInvalidAmount},
@@ -98,6 +100,33 @@ func TestUnmarshalJSON(t *testing.T) {
 				t.Fatalf("UnmarshalJSON error = %v, want %v", err, tt.wantErr)
 			}
 			if m != (Money{Minor: 1, Currency: "USD"}) {
+				t.Fatalf("UnmarshalJSON mutated the receiver on error: %+v", m)
+			}
+		})
+	}
+}
+
+func TestUnmarshalJSONCurrencyErrorClass(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want error
+	}{
+		// A well-formed code that does not fit the three-byte buffer must be
+		// classified like Parse: it is unknown, not malformed.
+		{name: "plain oversized code", body: `{"amount":"1.00","currency":"USDX"}`, want: ErrUnknownCurrency},
+		{name: "escaped oversized code", body: `{"amount":"1.00","currency":"\u0055\u0053\u0044\u0058"}`, want: ErrUnknownCurrency},
+		// A broken escape is malformed even when the code would not fit.
+		{name: "malformed escaped code", body: `{"amount":"1.00","currency":"USDX\uZZZZ"}`, want: ErrInvalidAmount},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var m Money
+			err := m.UnmarshalJSON([]byte(tt.body))
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("UnmarshalJSON error = %v, want %v", err, tt.want)
+			}
+			if m != (Money{}) {
 				t.Fatalf("UnmarshalJSON mutated the receiver on error: %+v", m)
 			}
 		})

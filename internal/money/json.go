@@ -40,12 +40,13 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 	i++
 
 	var (
-		amountBuf    [maxAmountLength]byte
-		amountLen    int
-		currencyBuf  [3]byte
-		currencyLen  int
-		seenAmount   bool
-		seenCurrency bool
+		amountBuf       [maxAmountLength]byte
+		amountLen       int
+		currencyBuf     [3]byte
+		currencyLen     int
+		currencyTooLong bool
+		seenAmount      bool
+		seenCurrency    bool
 	)
 	first := true
 	for {
@@ -77,8 +78,8 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("%w: invalid or oversized object key", ErrInvalidAmount)
 		}
 		var keyBuf [8]byte
-		keyLen, ok := decodeJSONString(data[i:keyEnd], keyBuf[:])
-		if !ok {
+		keyLen, status := decodeJSONString(data[i:keyEnd], keyBuf[:])
+		if status != jsonStringOK {
 			return fmt.Errorf("%w: invalid or oversized object key", ErrInvalidAmount)
 		}
 		i = keyEnd
@@ -114,14 +115,20 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("%w: field %q is too long", ErrInvalidAmount, keyName)
 		}
 		if keyName == "amount" {
-			amountLen, ok = decodeJSONString(data[i:valueEnd], amountBuf[:])
-			if !ok {
+			amountLen, status = decodeJSONString(data[i:valueEnd], amountBuf[:])
+			if status != jsonStringOK {
 				return fmt.Errorf("%w: field %q is invalid or too long", ErrInvalidAmount, keyName)
 			}
 		} else {
-			currencyLen, ok = decodeJSONString(data[i:valueEnd], currencyBuf[:])
-			if !ok {
-				return fmt.Errorf("%w: field %q is invalid or too long", ErrInvalidAmount, keyName)
+			currencyLen, status = decodeJSONString(data[i:valueEnd], currencyBuf[:])
+			switch status {
+			case jsonStringOK:
+			case jsonStringOverflow:
+				// A well-formed code longer than any ISO 4217 code is
+				// unknown, not malformed.
+				currencyTooLong = true
+			default:
+				return fmt.Errorf("%w: field %q is invalid", ErrInvalidAmount, keyName)
 			}
 		}
 		i = valueEnd
@@ -134,7 +141,7 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 	if !seenAmount || !seenCurrency {
 		return fmt.Errorf("%w: amount and currency are required", ErrInvalidAmount)
 	}
-	if currencyLen != len(currencyBuf) {
+	if currencyTooLong || currencyLen != len(currencyBuf) {
 		return ErrUnknownCurrency
 	}
 	exponent, ok := currencyExponents[currencyBuf]
@@ -161,22 +168,33 @@ func keyEquals(key []byte, name string) bool {
 	return true
 }
 
+type jsonStringStatus int
+
+const (
+	jsonStringOK jsonStringStatus = iota
+	jsonStringMalformed
+	jsonStringOverflow
+)
+
 // decodeJSONString decodes one quoted JSON string into dst without allocating.
-// It reports false on malformed escapes, control characters or overflow.
-func decodeJSONString(raw, dst []byte) (int, bool) {
+// It distinguishes a malformed string from a well-formed one that does not fit
+// in dst, so callers can map an oversized currency code to ErrUnknownCurrency.
+// An overflowing string is still validated to the end before reporting.
+func decodeJSONString(raw, dst []byte) (int, jsonStringStatus) {
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-		return 0, false
+		return 0, jsonStringMalformed
 	}
 	n := 0
+	overflow := false
 	for i := 1; i < len(raw)-1; i++ {
 		c := raw[i]
 		if c == '"' {
-			return 0, false
+			return 0, jsonStringMalformed
 		}
 		if c == '\\' {
 			i++
 			if i >= len(raw)-1 {
-				return 0, false
+				return 0, jsonStringMalformed
 			}
 			switch raw[i] {
 			case '"', '\\', '/':
@@ -194,30 +212,41 @@ func decodeJSONString(raw, dst []byte) (int, bool) {
 			case 'u':
 				r, next, ok := decodeUnicodeEscape(raw, i)
 				if !ok {
-					return 0, false
+					return 0, jsonStringMalformed
 				}
 				i = next
+				if overflow {
+					continue
+				}
 				var encoded [utf8.UTFMax]byte
 				size := utf8.EncodeRune(encoded[:], r)
 				if n+size > len(dst) {
-					return 0, false
+					overflow = true
+					continue
 				}
 				copy(dst[n:], encoded[:size])
 				n += size
 				continue
 			default:
-				return 0, false
+				return 0, jsonStringMalformed
 			}
 		} else if c < 0x20 {
-			return 0, false
+			return 0, jsonStringMalformed
+		}
+		if overflow {
+			continue
 		}
 		if n >= len(dst) {
-			return 0, false
+			overflow = true
+			continue
 		}
 		dst[n] = c
 		n++
 	}
-	return n, true
+	if overflow {
+		return 0, jsonStringOverflow
+	}
+	return n, jsonStringOK
 }
 
 // decodeUnicodeEscape decodes the four hex digits after a \u escape at i. An
