@@ -108,9 +108,10 @@ func TestBusinessTablesHaveOrganizationID(t *testing.T) {
 }
 
 // TestSchemaHasNoFloatingPointColumns is the database half of the anti-float
-// guard. Money is stored as BIGINT minor units, so REAL and DOUBLE PRECISION
-// must not appear in any table, including inside arrays, even in tables added
-// by later phases.
+// guard. Money is stored as BIGINT minor units, so no column may resolve to
+// REAL or DOUBLE PRECISION, including arrays, domains and arrays of domains.
+// information_schema reports domain elements as USER-DEFINED, so the check
+// follows pg_type domain and array links recursively to the base type.
 func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
 	pool := pgtest.Schema(t)
 	ctx := context.Background()
@@ -120,18 +121,32 @@ func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
 
 	floating := func() []string {
 		rows, err := pool.Query(ctx, `
-			SELECT c.table_name || '.' || c.column_name || ' ' || COALESCE(e.data_type, c.data_type)
-			FROM information_schema.columns c
-			LEFT JOIN information_schema.element_types e
-			  ON e.object_catalog = c.table_catalog
-			 AND e.object_schema = c.table_schema
-			 AND e.object_name = c.table_name
-			 AND e.object_type = 'TABLE'
-			 AND e.collection_type_identifier = c.dtd_identifier
-			WHERE c.table_schema = current_schema()
-			  AND (c.data_type IN ('real', 'double precision')
-			    OR e.data_type IN ('real', 'double precision'))
-			ORDER BY c.table_name, c.column_name`)
+			WITH RECURSIVE column_types AS (
+				SELECT a.attrelid, a.attnum, a.attname, a.atttypid AS typid, 0 AS depth
+				FROM pg_catalog.pg_attribute a
+				JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+				JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = current_schema()
+				  AND c.relkind IN ('r', 'p', 'f', 'm')
+				  AND a.attnum > 0
+				  AND NOT a.attisdropped
+				UNION ALL
+				SELECT ct.attrelid, ct.attnum, ct.attname,
+				       CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END,
+				       ct.depth + 1
+				FROM column_types ct
+				JOIN pg_catalog.pg_type t ON t.oid = ct.typid
+				WHERE ct.depth < 16
+				  AND ((t.typtype = 'd' AND t.typbasetype <> 0)
+				    OR (t.typelem <> 0 AND t.typcategory = 'A'))
+			)
+			SELECT DISTINCT c.relname || '.' || ct.attname || ' ' ||
+			       CASE t.typname WHEN 'float4' THEN 'real' ELSE 'double precision' END
+			FROM column_types ct
+			JOIN pg_catalog.pg_class c ON c.oid = ct.attrelid
+			JOIN pg_catalog.pg_type t ON t.oid = ct.typid
+			WHERE t.typname IN ('float4', 'float8')
+			ORDER BY 1`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -166,19 +181,28 @@ func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
 		t.Fatalf("schema has floating-point columns: %v", got)
 	}
 
-	// Prove the guard fails for scalar and array floating-point columns.
+	// Prove the guard fails for scalars, arrays, domains and arrays of domains.
 	if _, err := pool.Exec(ctx, `
+		CREATE DOMAIN rate_real AS REAL;
+		CREATE DOMAIN rate_real_alias AS rate_real;
+		CREATE DOMAIN rate_array AS REAL[];
 		CREATE TABLE floating_point_probe (
-			amount  DOUBLE PRECISION,
-			amounts DOUBLE PRECISION[],
-			ratio   REAL,
-			ratios  REAL[]
+			amount        DOUBLE PRECISION,
+			amounts       DOUBLE PRECISION[],
+			array_domain  rate_array,
+			direct_domain rate_real,
+			domain_arrays rate_real_alias[],
+			ratio         REAL,
+			ratios        REAL[]
 		)`); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{
 		"floating_point_probe.amount double precision",
 		"floating_point_probe.amounts double precision",
+		"floating_point_probe.array_domain real",
+		"floating_point_probe.direct_domain real",
+		"floating_point_probe.domain_arrays real",
 		"floating_point_probe.ratio real",
 		"floating_point_probe.ratios real",
 	}
