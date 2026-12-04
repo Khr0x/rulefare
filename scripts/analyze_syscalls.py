@@ -44,6 +44,20 @@ def analyze(lines):
         match = re.search(r'\bclose\((\d+)\)', line)
         if match:
             eventfds.discard(int(match.group(1)))
+        match = re.search(r'\bdup\((\d+)\)\s*=\s*(\d+)', line)
+        if match:
+            old, new = (int(group) for group in match.groups())
+            if old in eventfds:
+                eventfds.add(new)
+            else:
+                eventfds.discard(new)
+        match = re.search(r'\bdup[23]\((\d+),\s*(\d+)', line)
+        if match:
+            old, new = (int(group) for group in match.groups())
+            if old in eventfds:
+                eventfds.add(new)
+            else:
+                eventfds.discard(new)
 
         marker = re.search(r'write\(2, "RULEFARE_IO_(BEGIN|END) (\w+)\\n"', line)
         if marker:

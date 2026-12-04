@@ -49,6 +49,15 @@ class SyscallTraceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             analyze(lines)
 
+    def test_eventfd_dup_replacement_is_rejected(self):
+        lines = [
+            '10 eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK) = 6',
+            '10 openat(AT_FDCWD, "/tmp/file", O_RDONLY) = 7',
+            '10 dup2(7, 6) = 6',
+        ] + trace(['10 read(6, "data", 4) = 4'])
+        with self.assertRaises(AssertionError):
+            analyze(lines)
+
     def test_split_arguments_and_markers(self):
         lines = trace(['11 mmap(NULL, 4096, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, <unfinished ...>',
                        '11 <... mmap resumed> -1, 0) = 0xffff0000'])
