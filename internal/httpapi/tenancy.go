@@ -120,12 +120,17 @@ func (h *tenancyHandlers) updateOrganization(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var body updateOrganizationRequest
-	if !decodeJSON(w, r, &body) {
+	data, ok := decodeJSON(w, r, &body)
+	// Log presence before returning on any decode failure: the field must be
+	// recorded even when another field makes the body invalid. The value is
+	// never logged.
+	if hasTopLevelKey(data, "organization_id") {
+		Logger(r.Context()).Warn("ignoring organization_id from request body")
+	}
+	if !ok {
 		return
 	}
 	if len(body.OrganizationID) != 0 {
-		// Never log the value: it is untrusted input and may be personal data.
-		Logger(r.Context()).Warn("ignoring organization_id from request body")
 		if bytes.Equal(bytes.TrimSpace(body.OrganizationID), []byte("null")) {
 			writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 				"organization_id must not be null", RequestID(r.Context()))
@@ -268,19 +273,21 @@ func newAPIKeyResponse(key tenancy.APIKey) apiKeyResponse {
 }
 
 // decodeJSON reads exactly one JSON object with no unknown fields. It writes
-// the response itself and reports whether decoding succeeded.
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+// the response itself and returns the raw body even when validation fails, so
+// callers can log ignored fields that were present. The body may be nil when
+// it was never read, for example on an unsupported Content-Type.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) ([]byte, bool) {
 	requestID := RequestID(r.Context())
 	contentTypes := r.Header.Values("Content-Type")
 	if len(contentTypes) != 1 {
 		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
 			"Unsupported Media Type", "Content-Type must be a single application/json value", requestID)
-		return false
+		return nil, false
 	}
 	if !validContentType(contentTypes[0]) {
 		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
 			"Unsupported Media Type", "Content-Type must be application/json", requestID)
-		return false
+		return nil, false
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
@@ -290,18 +297,18 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		if errors.As(err, &tooLarge) {
 			writeProblemDetail(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE",
 				"Payload Too Large", "request body exceeds the allowed size", requestID)
-			return false
+			return data, false
 		}
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
-		return false
+		return data, false
 	}
 	// encoding/json replaces invalid UTF-8 with U+FFFD instead of failing.
 	// Reject it so a malformed body cannot silently change the stored name.
 	if !utf8.Valid(data) {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
-		return false
+		return data, false
 	}
 	// encoding/json silently keeps the last value of a duplicate key. Reject
 	// duplicates before a valid value can hide an invalid one, then reject
@@ -310,18 +317,18 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if err != nil {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
-		return false
+		return data, false
 	}
 	nul, err := containsNULString(data)
 	if err != nil {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
-		return false
+		return data, false
 	}
 	if duplicate || nul || containsUnpairedSurrogate(data) {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
-		return false
+		return data, false
 	}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -329,15 +336,49 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if err := decoder.Decode(dst); err != nil {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
-		return false
+		return data, false
 	}
 	var extra any
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"body must contain a single JSON object", requestID)
+		return data, false
+	}
+	return data, true
+}
+
+// hasTopLevelKey reports whether data is a JSON object with a top-level key
+// matching name case-insensitively. It is used to log ignored tenant selectors
+// even when strict decoding fails for another field.
+func hasTopLevelKey(data []byte, name string) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	token, err := decoder.Token()
+	if err != nil {
 		return false
 	}
-	return true
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '{' {
+		return false
+	}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return false
+		}
+		if asciiEqualFold(key, name) {
+			return true
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return false
+		}
+	}
+	return false
 }
 
 // containsDuplicateKeys walks every object because encoding/json keeps only
