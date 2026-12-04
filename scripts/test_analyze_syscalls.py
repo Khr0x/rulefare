@@ -31,6 +31,15 @@ class SyscallTraceTests(unittest.TestCase):
         self.assertIn("'mmap_anonymous': 1", report)
         self.assertIn("'epoll_pwait': 1", report)
 
+    def test_go_runtime_eventfd_wakeups_are_allowed(self):
+        lines = ['10 eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK) = 6'] + trace([
+            '10 write(6, "\\1\\0\\0\\0\\0\\0\\0\\0", 8) = 8',
+            '12 read(6, "\\1\\0\\0\\0\\0\\0\\0\\0", 8) = 8',
+        ])
+        report = analyze(lines)
+        self.assertIn("'eventfd_write': 1", report)
+        self.assertIn("'eventfd_read': 1", report)
+
     def test_split_arguments_and_markers(self):
         lines = trace(['11 mmap(NULL, 4096, PROT_READ, MAP_PRIVATE|MAP_ANONYMOUS, <unfinished ...>',
                        '11 <... mmap resumed> -1, 0) = 0xffff0000'])

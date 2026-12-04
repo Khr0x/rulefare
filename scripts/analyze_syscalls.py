@@ -32,9 +32,16 @@ def complete_calls(lines):
 
 
 def analyze(lines):
+    records = complete_calls(lines)
+    eventfds = set()
+    for line in records:
+        match = re.search(r'\beventfd2?\([^)]*\)\s*=\s*(\d+)', line)
+        if match:
+            eventfds.add(int(match.group(1)))
+
     windows = {}
     active = None
-    for line in complete_calls(lines):
+    for line in records:
         marker = re.search(r'write\(2, "RULEFARE_IO_(BEGIN|END) (\w+)\\n"', line)
         if marker:
             kind, name = marker.groups()
@@ -67,12 +74,24 @@ def analyze(lines):
                 if name_of_call == 'mmap':
                     assert 'MAP_ANONYMOUS' in line and re.search(r', -1, 0\)', line), line
                     name_of_call = 'mmap_anonymous'
+                if name_of_call in ('read', 'write'):
+                    fd_match = re.match(r'\s*\d+\s+(?:read|write)\((\d+),', line)
+                    if fd_match and int(fd_match.group(1)) in eventfds:
+                        # Go's runtime wakes the netpoller through an eventfd.
+                        # This is internal synchronization, not external I/O.
+                        name_of_call = 'eventfd_' + name_of_call
                 calls[name_of_call] += 1
             else:
                 assert '--- SIG' in line or '+++ exited' in line, line
         rows.append(f'{name}: observed={dict(calls)}')
-        assert not (set(calls) - {'epoll_pwait', 'epoll_wait', 'epoll_pwait2', 'mmap_anonymous'}), (name, calls)
-    rows.append('PASS: no file access, descriptor reads/writes or network calls in Evaluate windows; marker writes excluded.')
+        assert not (set(calls) - {
+            'epoll_pwait', 'epoll_wait', 'epoll_pwait2', 'mmap_anonymous',
+            'eventfd_read', 'eventfd_write',
+        }), (name, calls)
+    rows.append(
+        'PASS: no file access, external descriptor reads/writes or network calls '
+        'in Evaluate windows; marker writes and Go runtime eventfd wakeups excluded.'
+    )
     return '\n'.join(rows) + '\n'
 
 
