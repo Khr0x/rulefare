@@ -147,7 +147,7 @@ func TestGetOrganizationUsesAuthenticatedOrg(t *testing.T) {
 			return tenancy.Organization{ID: orgA, Name: "Horizonte Demo", Currency: "MXN", CreatedAt: createdAt}, nil
 		},
 	}
-	handler, _ := testTenancyHandler(t, store)
+	handler, logs := testTenancyHandler(t, store)
 
 	rec, body := doTenancyRequest(t, handler, testToken, http.MethodGet, "/v1/organization?organization_id="+orgB, "")
 	if rec.Code != http.StatusOK {
@@ -161,6 +161,12 @@ func TestGetOrganizationUsesAuthenticatedOrg(t *testing.T) {
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+	}
+	if !strings.Contains(logs.String(), "ignoring organization_id from request query") {
+		t.Fatalf("query organization_id was not logged: %s", logs.String())
+	}
+	if strings.Contains(logs.String(), orgB) {
+		t.Fatalf("logs leak the organization_id value: %s", logs.String())
 	}
 }
 
@@ -178,7 +184,7 @@ func TestUpdateOrganization(t *testing.T) {
 			return tenancy.Organization{ID: orgA, Name: "Horizonte Renombrada", Currency: "USD"}, nil
 		},
 	}
-	handler, _ := testTenancyHandler(t, store)
+	handler, logs := testTenancyHandler(t, store)
 
 	// organization_id in the body must be ignored in favor of the credential.
 	rec, body := doTenancyRequest(t, handler, testToken, http.MethodPatch, "/v1/organization",
@@ -188,6 +194,12 @@ func TestUpdateOrganization(t *testing.T) {
 	}
 	if gotUpdate.Name == nil || *gotUpdate.Name != "Horizonte Renombrada" || gotUpdate.Currency != nil {
 		t.Fatalf("update = %+v", gotUpdate)
+	}
+	if !strings.Contains(logs.String(), "ignoring organization_id from request body") {
+		t.Fatalf("body organization_id was not logged: %s", logs.String())
+	}
+	if strings.Contains(logs.String(), orgB) {
+		t.Fatalf("logs leak the organization_id value: %s", logs.String())
 	}
 }
 

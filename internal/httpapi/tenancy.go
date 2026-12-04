@@ -69,7 +69,19 @@ func tenancyRoutes(store TenancyStore) http.Handler {
 	mux.HandleFunc("GET /v1/api-keys", h.listAPIKeys)
 	mux.HandleFunc("POST /v1/api-keys", h.createAPIKey)
 	mux.HandleFunc("DELETE /v1/api-keys/{id}", h.revokeAPIKey)
-	return mux
+	return logIgnoredOrganizationID(mux)
+}
+
+// logIgnoredOrganizationID records an attempt to select the tenant through the
+// query string. The organization always comes from the credential, so the
+// value is ignored and never logged.
+func logIgnoredOrganizationID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("organization_id") {
+			Logger(r.Context()).Warn("ignoring organization_id from request query")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (h *tenancyHandlers) getOrganization(w http.ResponseWriter, r *http.Request) {
