@@ -107,6 +107,71 @@ func TestBusinessTablesHaveOrganizationID(t *testing.T) {
 	}
 }
 
+// TestSchemaHasNoFloatingPointColumns is the database half of the anti-float
+// guard. Money is stored as BIGINT minor units, so REAL and DOUBLE PRECISION
+// must not appear in any table, including those added by later phases.
+func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
+	pool := pgtest.Schema(t)
+	ctx := context.Background()
+	if _, err := postgres.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+
+	floating := func() []string {
+		rows, err := pool.Query(ctx, `
+			SELECT table_name || '.' || column_name || ' ' || data_type
+			FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND data_type IN ('real', 'double precision')
+			ORDER BY table_name, column_name`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+
+		var columns []string
+		for rows.Next() {
+			var column string
+			if err := rows.Scan(&column); err != nil {
+				t.Fatal(err)
+			}
+			columns = append(columns, column)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return columns
+	}
+
+	// The guard must not pass vacuously before the migrations add columns.
+	var total int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = current_schema()`).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total == 0 {
+		t.Fatal("schema has no columns; the anti-float guard would pass vacuously")
+	}
+
+	if got := floating(); len(got) != 0 {
+		t.Fatalf("schema has floating-point columns: %v", got)
+	}
+
+	// Prove the guard fails for floating-point columns.
+	if _, err := pool.Exec(ctx, `
+		CREATE TABLE floating_point_probe (
+			amount DOUBLE PRECISION,
+			ratio  REAL
+		)`); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"floating_point_probe.amount double precision", "floating_point_probe.ratio real"}
+	if got := floating(); !slices.Equal(got, want) {
+		t.Fatalf("anti-float guard found %v, want %v", got, want)
+	}
+}
+
 func TestOrganizationAndAPIKeySchema(t *testing.T) {
 	pool := pgtest.Schema(t)
 	ctx := context.Background()
