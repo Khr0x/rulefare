@@ -488,8 +488,8 @@ func hex4(data []byte) (uint16, bool) {
 // around the separator and equals sign are allowed; spaces inside the quoted
 // value are not.
 func validContentType(value string) bool {
-	parts := strings.Split(value, ";")
-	if !strings.EqualFold(strings.TrimSpace(parts[0]), "application/json") {
+	parts := strings.Split(strings.Trim(value, " \t"), ";")
+	if !asciiEqualFold(strings.Trim(parts[0], " \t"), "application/json") {
 		return false
 	}
 	if len(parts) == 1 {
@@ -499,11 +499,32 @@ func validContentType(value string) bool {
 		return false
 	}
 	name, parameterValue, ok := strings.Cut(parts[1], "=")
-	if !ok || !strings.EqualFold(strings.TrimSpace(name), "charset") {
+	if !ok || !asciiEqualFold(strings.Trim(name, " \t"), "charset") {
 		return false
 	}
-	parameterValue = strings.TrimSpace(parameterValue)
-	return strings.EqualFold(parameterValue, "utf-8") || strings.EqualFold(parameterValue, `"utf-8"`)
+	parameterValue = strings.Trim(parameterValue, " \t")
+	return asciiEqualFold(parameterValue, "utf-8") || asciiEqualFold(parameterValue, `"utf-8"`)
+}
+
+// asciiEqualFold compares ASCII tokens without Unicode case folding, which
+// would equate characters such as 'ſ' with 's'.
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, body any) {
