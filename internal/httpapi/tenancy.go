@@ -278,11 +278,18 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 			"Unsupported Media Type", "Content-Type must be a single application/json value", requestID)
 		return false
 	}
-	mediaType, _, err := mime.ParseMediaType(contentTypes[0])
+	mediaType, params, err := mime.ParseMediaType(contentTypes[0])
 	if err != nil || mediaType != "application/json" {
 		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
 			"Unsupported Media Type", "Content-Type must be application/json", requestID)
 		return false
+	}
+	for name, value := range params {
+		if name != "charset" || !strings.EqualFold(value, "utf-8") {
+			writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
+				"Unsupported Media Type", "Content-Type must not declare conflicting parameters", requestID)
+			return false
+		}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)

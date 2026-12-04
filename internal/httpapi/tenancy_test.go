@@ -289,6 +289,33 @@ func TestUpdateOrganizationValidation(t *testing.T) {
 	}
 }
 
+func TestUpdateOrganizationRejectsAmbiguousContentTypeParameters(t *testing.T) {
+	const orgA tenancy.OrgID = "org-a"
+	store := &fakeTenancyStore{
+		authenticate: func(_ context.Context, _ string) (tenancy.OrgID, error) { return orgA, nil },
+		updateOrganization: func(context.Context, tenancy.OrgID, tenancy.OrganizationUpdate) (tenancy.Organization, error) {
+			t.Fatal("ambiguous Content-Type parameters reached the store")
+			return tenancy.Organization{}, nil
+		},
+	}
+	handler, _ := testTenancyHandler(t, store)
+
+	for _, contentType := range []string{
+		`application/json; charset=utf-8; charset*=utf-8''iso-8859-1`,
+		`application/json; charset=iso-8859-1`,
+		`application/json; boundary=x`,
+	} {
+		req := httptest.NewRequest(http.MethodPatch, "/v1/organization", strings.NewReader(`{"name":"Agencia"}`))
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("Content-Type %q: status = %d, want 415", contentType, rec.Code)
+		}
+	}
+}
+
 func TestUpdateOrganizationRejectsDuplicateContentType(t *testing.T) {
 	const orgA tenancy.OrgID = "org-a"
 	store := &fakeTenancyStore{
