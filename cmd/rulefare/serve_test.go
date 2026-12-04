@@ -14,6 +14,7 @@ import (
 
 	"github.com/Khr0x/rulefare/internal/postgres"
 	"github.com/Khr0x/rulefare/internal/postgres/pgtest"
+	"github.com/Khr0x/rulefare/internal/tenancy"
 )
 
 // unusedDB is a syntactically valid URL for tests that fail before connecting.
@@ -97,22 +98,51 @@ func TestServeStartsAndStopsCleanly(t *testing.T) {
 		}
 	}
 
-	// Readiness must run the same integrity check as startup: an edited
-	// applied migration must turn /readyz into a 503, not "no pending".
 	pool, err := postgres.Open(ctx, dbURL)
 	if err != nil {
 		t.Fatal(err)
 	}
+	store := tenancy.NewStore(postgres.NewDB(pool))
+	org, err := store.CreateOrganization(ctx, "Serve Test", "MXN")
+	if err != nil {
+		pool.Close()
+		t.Fatal(err)
+	}
+	_, token, err := store.CreateAPIKey(ctx, org)
+	if err != nil {
+		pool.Close()
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/organization", nil)
+	if err != nil {
+		pool.Close()
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		pool.Close()
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"id":"`+string(org)+`"`) {
+		pool.Close()
+		t.Fatalf("GET /v1/organization = %d %s", resp.StatusCode, body)
+	}
+
+	// Readiness must run the same integrity check as startup: an edited
+	// applied migration must turn /readyz into a 503, not "no pending".
 	if _, err := pool.Exec(ctx, `UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 1`); err != nil {
 		pool.Close()
 		t.Fatal(err)
 	}
 	pool.Close()
-	resp, err := http.Get("http://" + addr + "/readyz")
+	resp, err = http.Get("http://" + addr + "/readyz")
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), `"migrations":"fail"`) {
 		t.Fatalf("tampered migration readiness = %d %s; want 503 with migrations fail", resp.StatusCode, body)

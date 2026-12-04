@@ -34,6 +34,79 @@ func TestEmbeddedMigrationsApplyFromScratch(t *testing.T) {
 	}
 }
 
+// TestBusinessTablesHaveOrganizationID is the schema guard for multi-tenancy.
+// Every business table must carry a NOT NULL organization_id so isolation does
+// not depend on remembering it in each query. Only the tenant registry itself
+// and the migration history are exempt. F3+ tables are covered automatically.
+func TestBusinessTablesHaveOrganizationID(t *testing.T) {
+	pool := pgtest.Schema(t)
+	ctx := context.Background()
+	if _, err := postgres.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+
+	var inspected bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = 'api_key'
+			  AND column_name = 'organization_id'
+			  AND is_nullable = 'NO'
+		)`).Scan(&inspected); err != nil {
+		t.Fatal(err)
+	}
+	if !inspected {
+		t.Fatal("api_key has no NOT NULL organization_id; the schema guard would pass vacuously")
+	}
+
+	missing := func() []string {
+		rows, err := pool.Query(ctx, `
+			SELECT t.table_name
+			FROM information_schema.tables t
+			WHERE t.table_schema = current_schema()
+			  AND t.table_type = 'BASE TABLE'
+			  AND t.table_name NOT IN ('organization', 'schema_migrations')
+			  AND NOT EXISTS (
+				SELECT 1 FROM information_schema.columns c
+				WHERE c.table_schema = t.table_schema
+				  AND c.table_name = t.table_name
+				  AND c.column_name = 'organization_id'
+				  AND c.is_nullable = 'NO'
+			  )
+			ORDER BY t.table_name`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+
+		var tables []string
+		for rows.Next() {
+			var table string
+			if err := rows.Scan(&table); err != nil {
+				t.Fatal(err)
+			}
+			tables = append(tables, table)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return tables
+	}
+
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("business tables without a NOT NULL organization_id: %v", got)
+	}
+
+	// Prove the guard fails for a new unscoped business table.
+	if _, err := pool.Exec(ctx, `CREATE TABLE unscoped_resource (id UUID PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if got := missing(); !slices.Equal(got, []string{"unscoped_resource"}) {
+		t.Fatalf("guard found %v, want [unscoped_resource]", got)
+	}
+}
+
 func TestOrganizationAndAPIKeySchema(t *testing.T) {
 	pool := pgtest.Schema(t)
 	ctx := context.Background()

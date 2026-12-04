@@ -13,11 +13,16 @@ import (
 
 // NewHandler returns the root handler with request IDs, trace context,
 // access logs and panic recovery. /readyz passes only when every check
-// passes. Tenancy endpoints arrive in T2.4.
-func NewHandler(logger *slog.Logger, checks ...Check) http.Handler {
+// passes. Every /v1 route requires an API key and receives its organization
+// from that credential. A nil store disables /v1 routes; serve always supplies
+// one.
+func NewHandler(logger *slog.Logger, store TenancyStore, checks ...Check) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz)
 	mux.HandleFunc("GET /readyz", readyz(checks))
+	if store != nil {
+		mux.Handle("/v1/", RequireAPIKey(store, tenancyRoutes(store)))
+	}
 	return observe(logger, mux)
 }
 

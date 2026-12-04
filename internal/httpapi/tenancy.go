@@ -1,0 +1,255 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"time"
+
+	"github.com/Khr0x/rulefare/internal/tenancy"
+)
+
+// maxJSONBody bounds an organization update. These payloads are tiny, so the
+// limit only protects the server from oversized or accidental input.
+const maxJSONBody = 1 << 20
+
+// TenancyStore is the subset of tenancy.Store the HTTP API needs. The OrgID
+// passed to every method comes from the authenticated credential.
+type TenancyStore interface {
+	APIKeyAuthenticator
+	GetOrganization(context.Context, tenancy.OrgID) (tenancy.Organization, error)
+	UpdateOrganization(context.Context, tenancy.OrgID, tenancy.OrganizationUpdate) (tenancy.Organization, error)
+	ListAPIKeys(context.Context, tenancy.OrgID) ([]tenancy.APIKey, error)
+	CreateAPIKey(context.Context, tenancy.OrgID) (tenancy.APIKey, string, error)
+	RevokeAPIKey(context.Context, tenancy.OrgID, string) error
+}
+
+type tenancyHandlers struct {
+	store TenancyStore
+}
+
+type organizationResponse struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Currency  string    `json:"currency"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type apiKeyResponse struct {
+	ID        string     `json:"id"`
+	Prefix    string     `json:"prefix"`
+	CreatedAt time.Time  `json:"created_at"`
+	RevokedAt *time.Time `json:"revoked_at"`
+}
+
+type createdAPIKeyResponse struct {
+	apiKeyResponse
+	APIKey string `json:"api_key"`
+}
+
+type updateOrganizationRequest struct {
+	Name     *string `json:"name"`
+	Currency *string `json:"currency"`
+	// OrganizationID is accepted only to be ignored. The tenant always comes
+	// from the authenticated key; the field never reaches the store.
+	OrganizationID json.RawMessage `json:"organization_id"`
+}
+
+func tenancyRoutes(store TenancyStore) http.Handler {
+	h := &tenancyHandlers{store: store}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/organization", h.getOrganization)
+	mux.HandleFunc("PATCH /v1/organization", h.updateOrganization)
+	mux.HandleFunc("GET /v1/api-keys", h.listAPIKeys)
+	mux.HandleFunc("POST /v1/api-keys", h.createAPIKey)
+	mux.HandleFunc("DELETE /v1/api-keys/{id}", h.revokeAPIKey)
+	return mux
+}
+
+func (h *tenancyHandlers) getOrganization(w http.ResponseWriter, r *http.Request) {
+	orgID, ok := authenticatedOrg(w, r)
+	if !ok {
+		return
+	}
+	org, err := h.store.GetOrganization(r.Context(), orgID)
+	if err != nil {
+		h.writeTenancyError(w, r, "get organization", err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, newOrganizationResponse(org))
+}
+
+func (h *tenancyHandlers) updateOrganization(w http.ResponseWriter, r *http.Request) {
+	orgID, ok := authenticatedOrg(w, r)
+	if !ok {
+		return
+	}
+	var body updateOrganizationRequest
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if len(body.OrganizationID) != 0 {
+		// Never log the value: it is untrusted input and may be personal data.
+		Logger(r.Context()).Warn("ignoring organization_id from request body")
+	}
+	if body.Name == nil && body.Currency == nil {
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"at least one of name or currency is required", RequestID(r.Context()))
+		return
+	}
+
+	org, err := h.store.UpdateOrganization(r.Context(), orgID, tenancy.OrganizationUpdate{
+		Name:     body.Name,
+		Currency: body.Currency,
+	})
+	if err != nil {
+		h.writeTenancyError(w, r, "update organization", err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, newOrganizationResponse(org))
+}
+
+func (h *tenancyHandlers) listAPIKeys(w http.ResponseWriter, r *http.Request) {
+	orgID, ok := authenticatedOrg(w, r)
+	if !ok {
+		return
+	}
+	keys, err := h.store.ListAPIKeys(r.Context(), orgID)
+	if err != nil {
+		h.writeTenancyError(w, r, "list API keys", err)
+		return
+	}
+	body := make([]apiKeyResponse, 0, len(keys))
+	for _, key := range keys {
+		body = append(body, newAPIKeyResponse(key))
+	}
+	writeJSON(w, r, http.StatusOK, body)
+}
+
+func (h *tenancyHandlers) createAPIKey(w http.ResponseWriter, r *http.Request) {
+	orgID, ok := authenticatedOrg(w, r)
+	if !ok {
+		return
+	}
+	key, token, err := h.store.CreateAPIKey(r.Context(), orgID)
+	if err != nil {
+		h.writeTenancyError(w, r, "create API key", err)
+		return
+	}
+	w.Header().Set("Location", "/v1/api-keys/"+key.ID)
+	writeJSON(w, r, http.StatusCreated, createdAPIKeyResponse{
+		apiKeyResponse: newAPIKeyResponse(key),
+		APIKey:         token,
+	})
+}
+
+func (h *tenancyHandlers) revokeAPIKey(w http.ResponseWriter, r *http.Request) {
+	orgID, ok := authenticatedOrg(w, r)
+	if !ok {
+		return
+	}
+	err := h.store.RevokeAPIKey(r.Context(), orgID, r.PathValue("id"))
+	if err != nil {
+		h.writeTenancyError(w, r, "revoke API key", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// writeTenancyError maps domain errors to stable responses. Unknown errors
+// fail closed with a generic 500 and are logged by type only.
+func (h *tenancyHandlers) writeTenancyError(w http.ResponseWriter, r *http.Request, operation string, err error) {
+	requestID := RequestID(r.Context())
+	switch {
+	case errors.Is(err, tenancy.ErrInvalidOrganization):
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request", err.Error(), requestID)
+	case errors.Is(err, tenancy.ErrOrganizationNotFound), errors.Is(err, tenancy.ErrAPIKeyNotFound), errors.Is(err, tenancy.ErrInvalidUUID):
+		writeProblemDetail(w, http.StatusNotFound, "NOT_FOUND", "Not Found", "", requestID)
+	default:
+		Logger(r.Context()).Error(operation+" failed", "error_type", errorType(err))
+		writeInternalError(w, requestID)
+	}
+}
+
+func authenticatedOrg(w http.ResponseWriter, r *http.Request) (tenancy.OrgID, bool) {
+	orgID, ok := tenancy.OrgIDFromContext(r.Context())
+	if !ok {
+		// RequireAPIKey should have rejected this request already.
+		writeUnauthorized(w, RequestID(r.Context()))
+		return "", false
+	}
+	return orgID, true
+}
+
+func newOrganizationResponse(org tenancy.Organization) organizationResponse {
+	return organizationResponse{
+		ID:        string(org.ID),
+		Name:      org.Name,
+		Currency:  org.Currency,
+		CreatedAt: org.CreatedAt,
+	}
+}
+
+func newAPIKeyResponse(key tenancy.APIKey) apiKeyResponse {
+	return apiKeyResponse{
+		ID:        key.ID,
+		Prefix:    key.Prefix,
+		CreatedAt: key.CreatedAt,
+		RevokedAt: key.RevokedAt,
+	}
+}
+
+// decodeJSON reads exactly one JSON object with no unknown fields. It writes
+// the response itself and reports whether decoding succeeded.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	requestID := RequestID(r.Context())
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeProblemDetail(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
+			"Unsupported Media Type", "Content-Type must be application/json", requestID)
+		return false
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeProblemDetail(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE",
+				"Payload Too Large", "request body exceeds the allowed size", requestID)
+			return false
+		}
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"invalid JSON body", requestID)
+		return false
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
+			"body must contain a single JSON object", requestID)
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, r *http.Request, status int, body any) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		Logger(r.Context()).Error("encode response failed", "error_type", errorType(err))
+		writeInternalError(w, RequestID(r.Context()))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	w.Write(append(data, '\n'))
+}
+
+func errorType(err error) string {
+	return fmt.Sprintf("%T", err)
+}

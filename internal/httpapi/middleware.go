@@ -179,6 +179,12 @@ func writeUnauthorized(w http.ResponseWriter, requestID string) {
 }
 
 func writeProblem(w http.ResponseWriter, status int, code, title, requestID string) {
+	writeProblemDetail(w, status, code, title, "", requestID)
+}
+
+// writeProblemDetail is writeProblem with an optional human-readable detail.
+// Details must not contain credentials or internal infrastructure data.
+func writeProblemDetail(w http.ResponseWriter, status int, code, title, detail, requestID string) {
 	// A handler may have prepared headers for a response it never completed
 	// (for example Content-Length before a panic after 103 Early Hints). They
 	// would truncate the problem+json body.
@@ -196,14 +202,18 @@ func writeProblem(w http.ResponseWriter, status int, code, title, requestID stri
 	if status == http.StatusUnauthorized {
 		header.Set("WWW-Authenticate", "Bearer")
 	}
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]any{
+	body := map[string]any{
 		"type":       "about:blank",
 		"title":      title,
 		"status":     status,
 		"code":       code,
 		"request_id": requestID,
-	})
+	}
+	if detail != "" {
+		body["detail"] = detail
+	}
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(body)
 }
 
 // recorder captures the status and size of a response.
