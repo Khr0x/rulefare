@@ -60,7 +60,17 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 		}
 		seen[key] = true
 
-		// Token decodes a string without materializing arrays or objects.
+		// Check the first byte of the value before Token decodes it: numbers,
+		// booleans, null, arrays and objects are rejected without being copied.
+		// Strings are bounded by their raw quoted length first.
+		start, ok := nextValueStart(data, decoder.InputOffset())
+		if !ok || data[start] != '"' {
+			return fmt.Errorf("%w: field %q must be a string", ErrInvalidAmount, key)
+		}
+		end, ok := quotedValueEnd(data, start)
+		if !ok || end-start > maxJSONValueLength {
+			return fmt.Errorf("%w: field %q is too long", ErrInvalidAmount, key)
+		}
 		valueToken, err := decoder.Token()
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidAmount, err)
@@ -92,4 +102,56 @@ func (m *Money) UnmarshalJSON(data []byte) error {
 	}
 	*m = parsed
 	return nil
+}
+
+// maxJSONValueLength bounds one raw quoted field. A valid amount is at most
+// 128 bytes and remains below this limit even with every digit escaped, so the
+// bound only rejects strings that Parse would discard anyway.
+const maxJSONValueLength = 1024
+
+// nextValueStart returns the index of the first byte of the value that follows
+// the most recently read key. InputOffset points at the end of the key token;
+// this skips the colon and any JSON whitespace without consuming the decoder.
+func nextValueStart(data []byte, offset int64) (int, bool) {
+	if offset < 0 || offset >= int64(len(data)) {
+		return 0, false
+	}
+	i := int(offset)
+	for i < len(data) && isJSONSpace(data[i]) {
+		i++
+	}
+	if i >= len(data) || data[i] != ':' {
+		return 0, false
+	}
+	i++
+	for i < len(data) && isJSONSpace(data[i]) {
+		i++
+	}
+	if i >= len(data) {
+		return 0, false
+	}
+	return i, true
+}
+
+// quotedValueEnd returns the index just past the closing quote of the JSON
+// string that starts at start. The scan stops after maxJSONValueLength bytes,
+// so an oversized rejected string is not traversed in full.
+func quotedValueEnd(data []byte, start int) (int, bool) {
+	limit := start + maxJSONValueLength + 1
+	if limit > len(data) {
+		limit = len(data)
+	}
+	for i := start + 1; i < limit; i++ {
+		switch data[i] {
+		case '\\':
+			i++ // Skip the escaped byte; \uXXXX continues as ordinary bytes.
+		case '"':
+			return i + 1, true
+		}
+	}
+	return 0, false
+}
+
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }

@@ -74,6 +74,8 @@ func TestUnmarshalJSON(t *testing.T) {
 		{name: "object amount", body: `{"amount":{},"currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		{name: "large unknown field", body: `{"amount":"1.00","currency":"MXN","extra":` + largeArray + `}`, wantErr: ErrInvalidAmount},
 		{name: "large amount array", body: `{"amount":` + largeArray + `,"currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "huge amount number", body: `{"amount":` + strings.Repeat("9", 1<<20) + `,"currency":"MXN"}`, wantErr: ErrInvalidAmount},
+		{name: "huge amount string", body: `{"amount":"` + strings.Repeat("9", 1<<20) + `","currency":"MXN"}`, wantErr: ErrInvalidAmount},
 		// encoding/json rejects malformed input before calling UnmarshalJSON,
 		// so the sentinel does not survive this path.
 		{name: "malformed JSON", body: `{"amount":`, anyErr: true},
