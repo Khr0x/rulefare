@@ -304,22 +304,21 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	// encoding/json silently keeps the last value of a duplicate key. Reject
-	// duplicates before a valid value can hide an invalid one, then walk every
-	// string so a NUL or an incomplete Unicode escape (decoded as U+FFFD)
-	// cannot reach PostgreSQL.
+	// duplicates before a valid value can hide an invalid one, then reject
+	// NUL and unpaired surrogates that the decoder would turn into U+FFFD.
 	duplicate, err := containsDuplicateKeys(data)
 	if err != nil {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
 		return false
 	}
-	invalid, err := containsInvalidString(data)
+	nul, err := containsNULString(data)
 	if err != nil {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
 		return false
 	}
-	if duplicate || invalid {
+	if duplicate || nul || containsUnpairedSurrogate(data) {
 		writeProblemDetail(w, http.StatusBadRequest, "INVALID_REQUEST", "Bad Request",
 			"invalid JSON body", requestID)
 		return false
@@ -396,7 +395,7 @@ func scanDuplicateObjects(decoder *json.Decoder) (bool, error) {
 	return false, nil
 }
 
-func containsInvalidString(data []byte) (bool, error) {
+func containsNULString(data []byte) (bool, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber() // Keep scanning past numbers outside float64 range.
 	for {
@@ -407,29 +406,104 @@ func containsInvalidString(data []byte) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if value, ok := token.(string); ok {
-			// U+FFFD is what encoding/json substitutes for an unpaired
-			// surrogate such as \uD800. PostgreSQL would store the replacement
-			// character, so reject the body instead.
-			if strings.IndexByte(value, 0) >= 0 || strings.ContainsRune(value, utf8.RuneError) {
-				return true, nil
-			}
+		if value, ok := token.(string); ok && strings.IndexByte(value, 0) >= 0 {
+			return true, nil
 		}
 	}
 }
 
-// validContentType is a strict allowlist instead of a MIME parser: extended
-// parameters (charset*, continuations) and quoted or spaced values can
-// normalize into an accepted value. Only these exact forms are allowed.
+// containsUnpairedSurrogate walks JSON strings in the raw bytes and validates
+// \uXXXX surrogate pairs. encoding/json replaces an unpaired surrogate with
+// U+FFFD, which PostgreSQL would store as data corruption. A literal U+FFFD is
+// still allowed, as are valid pairs.
+func containsUnpairedSurrogate(data []byte) bool {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		switch {
+		case !inString:
+			if data[i] == '"' {
+				inString = true
+			}
+		case data[i] == '"':
+			inString = false
+		case data[i] != '\\':
+			// Regular string byte.
+		case i+1 >= len(data):
+			return false // Truncated; the JSON decoder reports it.
+		default:
+			i++
+			if data[i] != 'u' {
+				continue
+			}
+			unit, ok := hex4(data[i+1:])
+			if !ok {
+				return false // Malformed escape; the JSON decoder reports it.
+			}
+			i += 4
+			switch {
+			case unit >= 0xD800 && unit <= 0xDBFF:
+				if i+6 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+					return true
+				}
+				low, ok := hex4(data[i+3:])
+				if !ok {
+					return false
+				}
+				if low < 0xDC00 || low > 0xDFFF {
+					return true
+				}
+				i += 6
+			case unit >= 0xDC00 && unit <= 0xDFFF:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hex4(data []byte) (uint16, bool) {
+	if len(data) < 4 {
+		return 0, false
+	}
+	var value uint16
+	for _, c := range data[:4] {
+		value <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			value |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			value |= uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			value |= uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return value, true
+}
+
+// validContentType accepts exactly application/json with an optional
+// charset=utf-8 parameter. Parameters are parsed by hand so extended syntax
+// (charset*, continuations) cannot normalize into an accepted value. Spaces
+// around the separator and equals sign are allowed; spaces inside the quoted
+// value are not.
 func validContentType(value string) bool {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "application/json",
-		"application/json;charset=utf-8", "application/json; charset=utf-8",
-		`application/json;charset="utf-8"`, `application/json; charset="utf-8"`:
-		return true
-	default:
+	parts := strings.Split(value, ";")
+	if !strings.EqualFold(strings.TrimSpace(parts[0]), "application/json") {
 		return false
 	}
+	if len(parts) == 1 {
+		return true
+	}
+	if len(parts) != 2 {
+		return false
+	}
+	name, parameterValue, ok := strings.Cut(parts[1], "=")
+	if !ok || !strings.EqualFold(strings.TrimSpace(name), "charset") {
+		return false
+	}
+	parameterValue = strings.TrimSpace(parameterValue)
+	return strings.EqualFold(parameterValue, "utf-8") || strings.EqualFold(parameterValue, `"utf-8"`)
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, body any) {

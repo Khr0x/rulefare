@@ -336,7 +336,9 @@ func TestUpdateOrganizationAcceptsQuotedCharsetAndSurrogatePair(t *testing.T) {
 		body        string
 	}{
 		{name: "quoted charset", contentType: `application/json; charset="utf-8"`, body: `{"name":"Agencia"}`},
+		{name: "quoted charset with extra separator space", contentType: `application/json;  charset="utf-8"`, body: `{"name":"Agencia"}`},
 		{name: "valid surrogate pair", contentType: "application/json", body: `{"name":"Agencia \uD83D\uDE00"}`},
+		{name: "literal replacement character", contentType: "application/json", body: `{"name":"Agencia \uFFFD"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
