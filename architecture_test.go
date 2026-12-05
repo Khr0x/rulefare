@@ -227,6 +227,28 @@ func TestFloatGuardChecksManyAndLegacyTags(t *testing.T) {
 	}
 }
 
+func TestFloatGuardChecksCombinedBuildTags(t *testing.T) {
+	// saldo is an int64 in every single-tag variant and becomes float64 only
+	// when alpha and beta are both set. The untagged consumer must be checked
+	// in that combined variant.
+	fsys := fstest.MapFS{
+		"internal/cross/cross.go":    {Data: []byte("package cross\n\nvar saldo = value()\n")},
+		"internal/cross/default.go":  {Data: []byte("//go:build !(alpha && beta)\n\npackage cross\n\nfunc value() int64 { return 0 }\n")},
+		"internal/cross/combined.go": {Data: []byte("//go:build alpha && beta\n\npackage cross\n\nfunc value() float64 { return 0 }\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"internal/cross/combined.go:5: float64",
+		"internal/cross/cross.go:3: float64",
+	}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
+	}
+}
+
 func TestFloatGuardChecksBuildTagVariants(t *testing.T) {
 	// Both files declare the same name under complementary custom tags. The
 	// guard must type-check both variants instead of silently choosing one.
@@ -404,67 +426,95 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	return violations, nil
 }
 
-// buildVariants returns the current build context plus one context per custom
-// tag assignment needed to include files the current context excludes. Files
-// excluded only by GOOS/GOARCH suffix are left to the platform currently
-// running the test; CI covers the production platform.
+// buildVariants returns the current build context plus one context per
+// combination of custom tags that selects files the current context excludes.
+// The union of all tags in the package is enumerated, so a consumer file with
+// no tags is checked in the alpha+beta variant too. Files excluded only by
+// GOOS/GOARCH or toolchain tags are left to the platform running the test.
 func buildVariants(ctxt build.Context, dir string, sources []buildSource) ([]build.Context, error) {
 	variants := []build.Context{ctxt}
 	seen := map[string]bool{contextKey(ctxt): true}
 	platform := knownPlatformTags()
+
+	customSet := map[string]bool{}
 	for _, source := range sources {
+		for _, tag := range source.tags {
+			if !isPlatformTag(tag, ctxt, platform) {
+				customSet[tag] = true
+			}
+		}
+	}
+	custom := make([]string, 0, len(customSet))
+	for tag := range customSet {
+		custom = append(custom, tag)
+	}
+	slices.Sort(custom)
+	if len(custom) == 0 {
+		return variants, nil
+	}
+	if len(custom) > 12 {
+		return nil, fmt.Errorf("%s: too many build tags (%d)", dir, len(custom))
+	}
+
+	baseMatch := make([]bool, len(sources))
+	for i, source := range sources {
 		match, err := ctxt.MatchFile(dir, pathpkg.Base(source.path))
 		if err != nil {
 			return nil, err
 		}
-		// GOOS/GOARCH/cgo tags select platform files and must not be forced
-		// through BuildTags: doing that mixes incompatible platform variants.
-		custom := make([]string, 0, len(source.tags))
-		for _, tag := range source.tags {
-			if !platform[tag] {
-				custom = append(custom, tag)
+		baseMatch[i] = match
+	}
+	for mask := 0; mask < 1<<len(custom); mask++ {
+		tags := make([]string, 0, len(ctxt.BuildTags)+len(custom))
+		for _, tag := range ctxt.BuildTags {
+			if !customSet[tag] {
+				tags = append(tags, tag)
 			}
 		}
-		if match || len(custom) == 0 {
+		for i, tag := range custom {
+			if mask&(1<<i) != 0 {
+				tags = append(tags, tag)
+			}
+		}
+		candidate := ctxt
+		candidate.BuildTags = tags
+		key := contextKey(candidate)
+		if seen[key] {
 			continue
 		}
-		if len(custom) > 16 {
-			return nil, fmt.Errorf("%s: too many build tags (%d)", source.path, len(custom))
-		}
-		mentioned := map[string]bool{}
-		for _, tag := range custom {
-			mentioned[tag] = true
-		}
-		for mask := 0; mask < 1<<len(custom); mask++ {
-			tags := make([]string, 0, len(ctxt.BuildTags)+len(custom))
-			for _, tag := range ctxt.BuildTags {
-				if !mentioned[tag] {
-					tags = append(tags, tag)
-				}
+		changed := false
+		for i, source := range sources {
+			if baseMatch[i] {
+				continue
 			}
-			for i, tag := range custom {
-				if mask&(1<<i) != 0 {
-					tags = append(tags, tag)
-				}
-			}
-			candidate := ctxt
-			candidate.BuildTags = tags
 			match, err := candidate.MatchFile(dir, pathpkg.Base(source.path))
 			if err != nil {
 				return nil, err
 			}
-			if !match {
-				continue
+			if match {
+				changed = true
+				break
 			}
-			key := contextKey(candidate)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			variants = append(variants, candidate)
 		}
+		if !changed {
+			continue
+		}
+		seen[key] = true
+		variants = append(variants, candidate)
 	}
 	return variants, nil
+}
+
+func isPlatformTag(tag string, ctxt build.Context, known map[string]bool) bool {
+	if known[tag] || slices.Contains(ctxt.ToolTags, tag) || slices.Contains(ctxt.ReleaseTags, tag) {
+		return true
+	}
+	for _, prefix := range []string{"goexperiment.", "amd64.v", "arm64.v"} {
+		if strings.HasPrefix(tag, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func contextKey(ctxt build.Context) string {
