@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 )
@@ -179,9 +180,11 @@ func TestFloatGuardRespectsBuildConstraints(t *testing.T) {
 	// would fail, but the guard must analyze only the files selected for the
 	// current GOOS.
 	fsys := fstest.MapFS{
-		"internal/probe/probe.go":        {Data: []byte("package probe\n")},
-		"internal/probe/probe_darwin.go": {Data: []byte("package probe\n\nvar platform float64\n")},
-		"internal/probe/probe_linux.go":  {Data: []byte("package probe\n\nvar platform float32\n")},
+		"internal/probe/probe.go":            {Data: []byte("package probe\n")},
+		"internal/probe/probe_darwin.go":     {Data: []byte("package probe\n\nvar platform float64\n")},
+		"internal/probe/probe_linux.go":      {Data: []byte("package probe\n\nvar platform float32\n")},
+		"internal/probe/directive_darwin.go": {Data: []byte("//go:build darwin\n\npackage probe\n\nvar directive int64\n")},
+		"internal/probe/directive_linux.go":  {Data: []byte("//go:build linux\n\npackage probe\n\nvar directive float32\n")},
 	}
 	found, err := floatViolations(fsys, "internal")
 	if err != nil {
@@ -192,7 +195,32 @@ func TestFloatGuardRespectsBuildConstraints(t *testing.T) {
 	case "darwin":
 		want = []string{"internal/probe/probe_darwin.go:3: float64"}
 	case "linux":
-		want = []string{"internal/probe/probe_linux.go:3: float32"}
+		want = []string{
+			"internal/probe/directive_linux.go:5: float32",
+			"internal/probe/probe_linux.go:3: float32",
+		}
+	}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
+	}
+}
+
+func TestFloatGuardChecksManyAndLegacyTags(t *testing.T) {
+	fsys := fstest.MapFS{
+		"internal/many/many.go": {
+			Data: []byte("//go:build t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9\n\npackage many\n\nvar nine float64\n"),
+		},
+		"internal/legacy/legacy.go": {
+			Data: []byte("// +build alpha\n// +build beta\n\npackage legacy\n\nvar old float64\n"),
+		},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"internal/legacy/legacy.go:6: float64",
+		"internal/many/many.go:5: float64",
 	}
 	if !slices.Equal(found, want) {
 		t.Fatalf("float violations = %q, want %q", found, want)
@@ -280,9 +308,18 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	}
 
 	fset := token.NewFileSet()
-	imp, err := moduleImporter(fset)
-	if err != nil {
-		return nil, err
+	importers := map[string]types.Importer{}
+	importerFor := func(tags []string) (types.Importer, error) {
+		key := strings.Join(tags, ",")
+		if imp, ok := importers[key]; ok {
+			return imp, nil
+		}
+		imp, err := moduleImporter(fset, tags)
+		if err != nil {
+			return nil, err
+		}
+		importers[key] = imp
+		return imp, nil
 	}
 	checker := &floatTypeChecker{
 		cache:  map[floatCacheKey][]string{},
@@ -328,6 +365,10 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 				Types: make(map[ast.Expr]types.TypeAndValue),
 				Defs:  make(map[*ast.Ident]types.Object),
 			}
+			imp, err := importerFor(variant.BuildTags)
+			if err != nil {
+				return nil, err
+			}
 			conf := types.Config{Importer: imp}
 			if _, err := conf.Check(module+"/"+dir, fset, files, info); err != nil {
 				return nil, fmt.Errorf("type-check %s: %w", dir, err)
@@ -370,26 +411,38 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 func buildVariants(ctxt build.Context, dir string, sources []buildSource) ([]build.Context, error) {
 	variants := []build.Context{ctxt}
 	seen := map[string]bool{contextKey(ctxt): true}
+	platform := knownPlatformTags()
 	for _, source := range sources {
 		match, err := ctxt.MatchFile(dir, pathpkg.Base(source.path))
 		if err != nil {
 			return nil, err
 		}
-		if match || len(source.tags) == 0 || len(source.tags) > 8 {
+		// GOOS/GOARCH/cgo tags select platform files and must not be forced
+		// through BuildTags: doing that mixes incompatible platform variants.
+		custom := make([]string, 0, len(source.tags))
+		for _, tag := range source.tags {
+			if !platform[tag] {
+				custom = append(custom, tag)
+			}
+		}
+		if match || len(custom) == 0 {
 			continue
 		}
+		if len(custom) > 16 {
+			return nil, fmt.Errorf("%s: too many build tags (%d)", source.path, len(custom))
+		}
 		mentioned := map[string]bool{}
-		for _, tag := range source.tags {
+		for _, tag := range custom {
 			mentioned[tag] = true
 		}
-		for mask := 0; mask < 1<<len(source.tags); mask++ {
-			tags := make([]string, 0, len(ctxt.BuildTags)+len(source.tags))
+		for mask := 0; mask < 1<<len(custom); mask++ {
+			tags := make([]string, 0, len(ctxt.BuildTags)+len(custom))
 			for _, tag := range ctxt.BuildTags {
 				if !mentioned[tag] {
 					tags = append(tags, tag)
 				}
 			}
-			for i, tag := range source.tags {
+			for i, tag := range custom {
 				if mask&(1<<i) != 0 {
 					tags = append(tags, tag)
 				}
@@ -418,10 +471,10 @@ func contextKey(ctxt build.Context) string {
 	return ctxt.GOOS + "/" + ctxt.GOARCH + "/" + strings.Join(ctxt.BuildTags, ",")
 }
 
-// buildTags returns the tag names used by the file's //go:build or // +build
-// lines. All tags are included, whether negated or not, so the caller can try
-// both assignments.
+// buildTags returns every tag named by the file's //go:build or // +build
+// lines. Legacy builds may use several +build lines, so all of them are read.
 func buildTags(src []byte) []string {
+	set := map[string]bool{}
 	for _, line := range strings.Split(string(src), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "package ") {
@@ -431,16 +484,51 @@ func buildTags(src []byte) []string {
 		if err != nil || expr == nil {
 			continue
 		}
-		set := map[string]bool{}
 		collectBuildTags(expr, set)
-		tags := make([]string, 0, len(set))
-		for tag := range set {
-			tags = append(tags, tag)
-		}
-		slices.Sort(tags)
-		return tags
 	}
-	return nil
+	if len(set) == 0 {
+		return nil
+	}
+	tags := make([]string, 0, len(set))
+	for tag := range set {
+		tags = append(tags, tag)
+	}
+	slices.Sort(tags)
+	return tags
+}
+
+var (
+	platformTagsOnce sync.Once
+	platformTags     map[string]bool
+)
+
+// knownPlatformTags is the set of toolchain-selected build tags. Adding one of
+// them to BuildTags would defeat go/build's GOOS/GOARCH matching.
+func knownPlatformTags() map[string]bool {
+	platformTagsOnce.Do(func() {
+		platformTags = map[string]bool{
+			"cgo": true, "unix": true, "boringcrypto": true,
+		}
+		for _, tag := range []string{
+			"aix", "android", "darwin", "dragonfly", "freebsd", "illumos", "ios",
+			"js", "linux", "netbsd", "openbsd", "plan9", "solaris", "wasip1", "windows",
+			"386", "amd64", "arm", "arm64", "loong64", "mips", "mips64", "mips64le",
+			"mipsle", "ppc64", "ppc64le", "riscv64", "s390x", "wasm",
+		} {
+			platformTags[tag] = true
+		}
+		out, err := exec.Command("go", "tool", "dist", "list").Output()
+		if err != nil {
+			return
+		}
+		for _, pair := range strings.Fields(string(out)) {
+			if osName, arch, ok := strings.Cut(pair, "/"); ok {
+				platformTags[osName] = true
+				platformTags[arch] = true
+			}
+		}
+	})
+	return platformTags
 }
 
 func collectBuildTags(expr constraint.Expr, tags map[string]bool) {
@@ -459,10 +547,15 @@ func collectBuildTags(expr constraint.Expr, tags map[string]bool) {
 }
 
 // moduleImporter builds a gc importer from the export data produced by the go
-// command. importer.Default cannot resolve module dependencies, so the export
-// files are collected with `go list -export`.
-func moduleImporter(fset *token.FileSet) (types.Importer, error) {
-	out, err := exec.Command("go", "list", "-export", "-deps", "-json", "./...").Output()
+// command for the given build tags. importer.Default cannot resolve module
+// dependencies, so the export files are collected with `go list -export`.
+func moduleImporter(fset *token.FileSet, tags []string) (types.Importer, error) {
+	args := []string{"list", "-export", "-deps", "-json"}
+	if len(tags) > 0 {
+		args = append(args, "-tags="+strings.Join(tags, ","))
+	}
+	args = append(args, "./...")
+	out, err := exec.Command("go", args...).Output()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {

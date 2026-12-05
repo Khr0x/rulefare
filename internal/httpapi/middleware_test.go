@@ -113,17 +113,25 @@ func TestObserveLogsOneLinePerRequest(t *testing.T) {
 }
 
 func TestObserveDurationUsesMicroseconds(t *testing.T) {
-	const sleep = 50 * time.Millisecond
+	const sleep = 1500 * time.Microsecond
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(sleep)
 	})
-	_, lines := do(t, h, httptest.NewRequest("GET", "/", nil))
-	got := logInt(t, accessLog(t, lines), "duration_us")
-	if minimum := int64(sleep / time.Microsecond); got < minimum {
-		t.Fatalf("duration_us = %d, want at least %d microseconds", got, minimum)
+	minimum := int64(sleep / time.Microsecond)
+	maximum := int64(100 * sleep / time.Microsecond)
+	subMillisecond := false
+	for i := 0; i < 5; i++ {
+		_, lines := do(t, h, httptest.NewRequest("GET", "/", nil))
+		got := logInt(t, accessLog(t, lines), "duration_us")
+		if got < minimum || got > maximum {
+			t.Fatalf("duration_us = %d, want between %d and %d microseconds", got, minimum, maximum)
+		}
+		if got%1000 != 0 {
+			subMillisecond = true
+		}
 	}
-	if maximum := int64(10 * time.Second / time.Microsecond); got > maximum {
-		t.Fatalf("duration_us = %d, want at most %d microseconds", got, maximum)
+	if !subMillisecond {
+		t.Fatal("duration_us has only millisecond resolution")
 	}
 }
 
