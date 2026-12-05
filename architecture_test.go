@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	pathpkg "path"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -269,6 +270,77 @@ func TestFloatGuardScansCgoFileFloats(t *testing.T) {
 	}
 }
 
+func TestFloatGuardDetectsGenericTypeArguments(t *testing.T) {
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {Data: []byte("package probe\n\ntype Amount[T any] struct {\n\tValue T\n}\n\nvar amount Amount[float64]\nvar other Amount[int64]\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"internal/probe/probe.go:7: float64"}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
+	}
+}
+
+func TestFloatGuardCgoConversionsAndCalls(t *testing.T) {
+	if os.Getenv("CGO_ENABLED") == "0" {
+		t.Skip("cgo disabled")
+	}
+	// C.double keeps its float64 effective type, the C.free statement does
+	// not derail the type-check, and Rate in the plain file is still seen.
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {Data: []byte("package probe\n\nimport \"math\"\n\nvar Rate = math.Sqrt(2)\n")},
+		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* #include <stdlib.h> */\nimport \"C\"\n\nvar Double = C.double(2)\n\nfunc Release() { C.free(nil) }\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("cgo file: %v", err)
+	}
+	want := []string{
+		"internal/probe/cgo.go:6: float64",
+		"internal/probe/probe.go:5: float64",
+	}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
+	}
+}
+
+func TestBuildVariantsSingleFileOrDoesNotExplode(t *testing.T) {
+	source := buildSource{
+		path: "internal/probe/probe.go",
+		dir:  "internal/probe",
+		expr: parseBuildExpr([]byte("//go:build t1 || t2 || t3 || t4 || t5 || t6 || t7 || t8 || t9 || t10\n\npackage probe\n")),
+	}
+	fsys := fstest.MapFS{source.path: {Data: []byte("//go:build t1 || t2 || t3 || t4 || t5 || t6 || t7 || t8 || t9 || t10\n\npackage probe\n")}}
+	ctxt := build.Default
+	ctxt.OpenFile = func(name string) (io.ReadCloser, error) {
+		return fsys.Open(filepath.ToSlash(name))
+	}
+	variants, err := buildVariants(ctxt, []buildSource{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(variants) > 12 {
+		t.Fatalf("variants = %d, want at most base plus the 10 alternatives", len(variants))
+	}
+}
+
+func TestRaceEnabledMatchesBuildInfo(t *testing.T) {
+	want := false
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "-race" && setting.Value == "true" {
+				want = true
+			}
+		}
+	}
+	if got := raceEnabled(); got != want {
+		t.Fatalf("raceEnabled = %v, want %v", got, want)
+	}
+}
+
 func TestFloatGuardSkipsCgoWhenDisabled(t *testing.T) {
 	t.Setenv("CGO_ENABLED", "0")
 	fsys := fstest.MapFS{
@@ -375,9 +447,10 @@ func TestGoflagsTags(t *testing.T) {
 	if got := goflagsTags(); !slices.Equal(got, []string{"i"}) {
 		t.Fatalf("goflagsTags = %q, want [i]", got)
 	}
-	t.Setenv("GOFLAGS", "--tags alpha -tags beta,gamma")
-	if got := goflagsTags(); !slices.Equal(got, []string{"beta", "gamma"}) {
-		t.Fatalf("goflagsTags = %q, want [beta gamma]", got)
+	// Go honors quotes around a GOFLAGS element, so both tags are selected.
+	t.Setenv("GOFLAGS", `"-tags=alpha beta"`)
+	if got := goflagsTags(); !slices.Equal(got, []string{"alpha", "beta"}) {
+		t.Fatalf("goflagsTags = %q, want [alpha beta]", got)
 	}
 }
 
@@ -528,6 +601,9 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		ctxt.CgoEnabled = true
 	}
 	ctxt.BuildTags = append(ctxt.BuildTags, goflagsTags()...)
+	if raceEnabled() && !slices.Contains(ctxt.BuildTags, "race") {
+		ctxt.BuildTags = append(ctxt.BuildTags, "race")
+	}
 
 	groups := map[string][]buildSource{}
 	var allSources []buildSource
@@ -709,12 +785,14 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 }
 
 // buildVariants derives contexts from the satisfying assignments of every
-// file in the module, plus every compatible merge of them. The merge closure
-// is computed to a fixed point, so combinations of any length (alpha alone,
-// alpha+beta, alpha+beta+gamma across consumer and dependency files) are
-// checked together. Platform tags and the conventional "ignore" tag are
-// fixed to the running toolchain instead of being forced, so impossible
-// arm/GOOS combinations and //go:build ignore files never produce variants.
+// file in the module, plus every compatible merge of assignments from
+// different files. Merging is restricted by provenance (the files each
+// assignment came from must be disjoint), so one file with a 10-way Or
+// contributes its ten solutions but not all 1024 subsets. Cross-file chains
+// of any length (alpha+beta+gamma across consumer and dependency files) are
+// still reached. Platform tags and the conventional "ignore" tag are fixed
+// to the running toolchain instead of being forced, so impossible arm/GOOS
+// combinations and //go:build ignore files never produce variants.
 func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, error) {
 	known := knownPlatformTags()
 	isPlatform := func(tag string) bool { return tag == "ignore" || isPlatformTag(tag, ctxt, known) }
@@ -725,18 +803,24 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 		return tag == "ignore"
 	})
 
-	var assignments []map[string]bool
+	// taggedAssignment is a tag assignment plus the sources it was derived
+	// from, used to avoid merging alternatives of the same file.
+	type taggedAssignment struct {
+		values  map[string]bool
+		sources map[int]bool
+	}
+	var assignments []taggedAssignment
 	seenAssignments := map[string]bool{}
-	addAssignment := func(assignment map[string]bool) bool {
-		key := assignmentKey(assignment)
+	addAssignment := func(a taggedAssignment) bool {
+		key := assignmentKey(a.values)
 		if seenAssignments[key] {
 			return false
 		}
 		seenAssignments[key] = true
-		assignments = append(assignments, assignment)
+		assignments = append(assignments, a)
 		return true
 	}
-	for _, source := range sources {
+	for idx, source := range sources {
 		if source.expr == nil {
 			continue
 		}
@@ -747,25 +831,44 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 				return nil, err
 			}
 			if match {
-				addAssignment(assignment)
+				addAssignment(taggedAssignment{values: assignment, sources: map[int]bool{idx: true}})
 			}
 		}
 	}
 
-	// Merge closure: newly merged assignments are appended and merged again,
-	// so chains of any length are reached without an arbitrary assignment cap.
+	// Merge closure across different files only: newly merged assignments
+	// are appended and merged again, so chains of any length are reached.
 	for i := 0; i < len(assignments); i++ {
 		for j := i + 1; j < len(assignments); j++ {
-			if merged, ok := mergeAssignments(assignments[i], assignments[j], isPlatform); ok {
-				addAssignment(merged)
+			overlap := false
+			for idx := range assignments[i].sources {
+				if assignments[j].sources[idx] {
+					overlap = true
+					break
+				}
 			}
+			if overlap {
+				continue
+			}
+			merged, ok := mergeAssignments(assignments[i].values, assignments[j].values, isPlatform)
+			if !ok {
+				continue
+			}
+			srcs := make(map[int]bool, len(assignments[i].sources)+len(assignments[j].sources))
+			for idx := range assignments[i].sources {
+				srcs[idx] = true
+			}
+			for idx := range assignments[j].sources {
+				srcs[idx] = true
+			}
+			addAssignment(taggedAssignment{values: merged, sources: srcs})
 		}
 	}
 
 	variants := []build.Context{base}
 	seenContexts := map[string]bool{contextKey(base): true}
 	for _, assignment := range assignments {
-		candidate := contextFor(base, assignment, isPlatform)
+		candidate := contextFor(base, assignment.values, isPlatform)
 		key := contextKey(candidate)
 		if seenContexts[key] {
 			continue
@@ -953,13 +1056,16 @@ func stripCgo(src []byte) ([]byte, error) {
 			}
 		}
 	}
-	isCSelector := func(expr ast.Expr) bool {
+	cSelector := func(expr ast.Expr) (*ast.SelectorExpr, bool) {
 		sel, ok := expr.(*ast.SelectorExpr)
 		if !ok {
-			return false
+			return nil, false
 		}
 		id, ok := sel.X.(*ast.Ident)
-		return ok && id.Name == "C"
+		if !ok || id.Name != "C" {
+			return nil, false
+		}
+		return sel, true
 	}
 	var stack []ast.Node
 	ast.Inspect(file, func(node ast.Node) bool {
@@ -969,18 +1075,38 @@ func stripCgo(src []byte) ([]byte, error) {
 		}
 		switch n := node.(type) {
 		case *ast.CallExpr:
-			if isCSelector(n.Fun) {
-				edits = append(edits, edit{offset(n.Pos()), offset(n.End()), "0"})
+			if sel, ok := cSelector(n.Fun); ok {
+				// C.double and C.float are conversions to floating-point
+				// types; keep their effective types instead of erasing them.
+				repl := "0"
+				switch sel.Sel.Name {
+				case "double":
+					repl = "float64(0)"
+				case "float":
+					repl = "float32(0)"
+				default:
+					if isStatementContext(stack) {
+						repl = "_ = 0"
+					}
+				}
+				edits = append(edits, edit{offset(n.Pos()), offset(n.End()), repl})
 			}
 		case *ast.CompositeLit:
-			if isCSelector(n.Type) {
+			if _, ok := cSelector(n.Type); ok {
 				edits = append(edits, edit{offset(n.Pos()), offset(n.End()), "0"})
 			}
 		case *ast.SelectorExpr:
-			if isCSelector(n) {
+			if sel, ok := cSelector(n); ok {
 				repl := "0"
 				if isTypeContext(stack) {
-					repl = "int64"
+					switch sel.Sel.Name {
+					case "double":
+						repl = "float64"
+					case "float":
+						repl = "float32"
+					default:
+						repl = "int64"
+					}
 				}
 				edits = append(edits, edit{offset(n.Pos()), offset(n.End()), repl})
 			}
@@ -1014,6 +1140,22 @@ func stripCgo(src []byte) ([]byte, error) {
 		out = next
 	}
 	return out, nil
+}
+
+// isStatementContext reports whether the innermost non-parenthesized ancestor
+// is an expression statement, where a call must be replaced by a statement.
+func isStatementContext(stack []ast.Node) bool {
+	for i := len(stack) - 1; i >= 0; i-- {
+		switch stack[i].(type) {
+		case *ast.ParenExpr:
+			continue
+		case *ast.ExprStmt:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // isTypeContext reports whether the innermost non-parenthesized ancestor is a
@@ -1074,6 +1216,22 @@ func floatLiteral(expr ast.Expr) bool {
 	return ok && lit.Kind == token.FLOAT
 }
 
+// raceEnabled reports whether this test binary was built with -race, as
+// recorded in its build info. The go command adds the "race" build tag and
+// instrumentation in that configuration, so the guard must analyze it too.
+func raceEnabled() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" && setting.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
+
 // parseBuildExpr combines every //go:build or // +build line before package.
 func parseBuildExpr(src []byte) constraint.Expr {
 	var expr constraint.Expr
@@ -1097,24 +1255,17 @@ func parseBuildExpr(src []byte) constraint.Expr {
 
 // goflagsTags returns the tags selected by GOFLAGS, so file matching and
 // export data use the same configuration as the surrounding go command. Go
-// accepts -tags=x, --tags=x and -tags x, and the last occurrence wins.
+// splits GOFLAGS honoring quoted elements and accepts -tags=x and --tags=x;
+// the last occurrence wins.
 func goflagsTags() []string {
 	var tags []string
-	fields := strings.Fields(os.Getenv("GOFLAGS"))
-	for i := 0; i < len(fields); i++ {
-		field := fields[i]
+	for _, field := range splitGOFLAGS(os.Getenv("GOFLAGS")) {
 		var value string
 		switch {
 		case strings.HasPrefix(field, "-tags="):
 			value = strings.TrimPrefix(field, "-tags=")
 		case strings.HasPrefix(field, "--tags="):
 			value = strings.TrimPrefix(field, "--tags=")
-		case field == "-tags" || field == "--tags":
-			if i+1 >= len(fields) {
-				continue
-			}
-			i++
-			value = fields[i]
 		default:
 			continue
 		}
@@ -1126,6 +1277,42 @@ func goflagsTags() []string {
 		}
 	}
 	return tags
+}
+
+// splitGOFLAGS splits s like the go command's quoted.Split: whitespace
+// separates elements, and an element may be wrapped in single or double
+// quotes (without unescaping).
+func splitGOFLAGS(s string) []string {
+	var fields []string
+	isSpace := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+	}
+	for len(s) > 0 {
+		for len(s) > 0 && isSpace(s[0]) {
+			s = s[1:]
+		}
+		if len(s) == 0 {
+			break
+		}
+		if s[0] == '"' || s[0] == '\'' {
+			quote := s[0]
+			s = s[1:]
+			i := strings.IndexByte(s, quote)
+			if i < 0 {
+				return nil
+			}
+			fields = append(fields, s[:i])
+			s = s[i+1:]
+			continue
+		}
+		i := 0
+		for i < len(s) && !isSpace(s[i]) {
+			i++
+		}
+		fields = append(fields, s[:i])
+		s = s[i:]
+	}
+	return fields
 }
 
 func isPlatformTag(tag string, ctxt build.Context, known map[string]bool) bool {
@@ -1186,11 +1373,11 @@ func knownPlatformTags() map[string]bool {
 // command for the given build tags. importer.Default cannot resolve module
 // dependencies, so the export files are collected with `go list -export`.
 func moduleImporter(fset *token.FileSet, tags []string) (types.Importer, error) {
-	args := []string{
-		"list", "-export", "-deps", "-json",
-		"-tags=" + strings.Join(tags, ","),
-		"./...",
+	args := []string{"list", "-export", "-deps", "-json"}
+	if raceEnabled() {
+		args = append(args, "-race")
 	}
+	args = append(args, "-tags="+strings.Join(tags, ","), "./...")
 	out, err := exec.Command("go", args...).Output()
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -1270,12 +1457,24 @@ func (c *floatTypeChecker) compute(t types.Type, foreign bool) []string {
 			return []string{"float64"}
 		}
 	case *types.Alias:
-		return c.namesMode(types.Unalias(t), foreign)
+		names := c.namesMode(types.Unalias(t), foreign)
+		if args := t.TypeArgs(); args != nil {
+			for i := 0; i < args.Len(); i++ {
+				names = append(names, c.namesMode(args.At(i), foreign)...)
+			}
+		}
+		return names
 	case *types.Named:
 		if obj := t.Obj(); obj != nil && obj.Pkg() != nil && !isLocalPackage(obj.Pkg().Path()) {
 			foreign = true
 		}
-		return c.namesMode(t.Underlying(), foreign)
+		names := c.namesMode(t.Underlying(), foreign)
+		if args := t.TypeArgs(); args != nil {
+			for i := 0; i < args.Len(); i++ {
+				names = append(names, c.namesMode(args.At(i), foreign)...)
+			}
+		}
+		return names
 	case *types.Interface:
 		iface := t.Complete()
 		var names []string
