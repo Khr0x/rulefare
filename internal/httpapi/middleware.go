@@ -23,6 +23,9 @@ const (
 // successful requests are logged at debug level to keep logs readable.
 var probePaths = map[string]bool{"/healthz": true, "/readyz": true}
 
+// elapsedSince is time.Since, replaceable in tests to pin the logged duration.
+var elapsedSince = time.Since
+
 // A caller-supplied request ID is kept only if it is short and plain, so it
 // cannot inject content into logs or headers.
 var validRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
@@ -124,7 +127,7 @@ func observe(logger *slog.Logger, next http.Handler) http.Handler {
 				"path", r.URL.Path,
 				"status", rec.status,
 				"bytes", rec.bytes,
-				"duration_us", time.Since(start).Microseconds(),
+				"duration_us", elapsedSince(start).Microseconds(),
 			}
 			if panicked {
 				failure := "panic"

@@ -249,6 +249,65 @@ func TestFloatGuardChecksCombinedBuildTags(t *testing.T) {
 	}
 }
 
+func TestFloatGuardSkipsCgoFiles(t *testing.T) {
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {Data: []byte("package probe\n")},
+		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* #include <stdlib.h> */\nimport \"C\"\n\nvar cgoValue float64\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("cgo file: %v", err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("float violations = %q, want none", found)
+	}
+}
+
+func TestBuildVariantsIgnoreArchitectureTags(t *testing.T) {
+	sources := []buildSource{{
+		path: "internal/probe/probe.go",
+		dir:  "internal/probe",
+		expr: parseBuildExpr([]byte("//go:build arm.7 && !arm.6\n\npackage probe\n")),
+	}}
+	variants, err := buildVariants(build.Default, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(variants) != 1 {
+		t.Fatalf("variants = %d, want only the base context", len(variants))
+	}
+}
+
+func TestBuildVariantsUseModuleWideTags(t *testing.T) {
+	source := buildSource{
+		path: "pkg/rates/rates.go",
+		dir:  "pkg/rates",
+		expr: parseBuildExpr([]byte("//go:build alpha && beta\n\npackage rates\n")),
+	}
+	fsys := fstest.MapFS{source.path: {Data: []byte("//go:build alpha && beta\n\npackage rates\n")}}
+	ctxt := build.Default
+	ctxt.OpenFile = func(name string) (io.ReadCloser, error) {
+		return fsys.Open(filepath.ToSlash(name))
+	}
+	variants, err := buildVariants(ctxt, []buildSource{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, variant := range variants {
+		if slices.Contains(variant.BuildTags, "alpha") && slices.Contains(variant.BuildTags, "beta") {
+			return
+		}
+	}
+	t.Fatalf("variants = %v, want one with alpha and beta", variants)
+}
+
+func TestGoflagsTags(t *testing.T) {
+	t.Setenv("GOFLAGS", "-mod=mod -tags=alpha,beta")
+	if got := goflagsTags(); !slices.Equal(got, []string{"alpha", "beta"}) {
+		t.Fatalf("goflagsTags = %q, want [alpha beta]", got)
+	}
+}
+
 func TestFloatGuardChecksBuildTagVariants(t *testing.T) {
 	// Both files declare the same name under complementary custom tags. The
 	// guard must type-check both variants instead of silently choosing one.
@@ -287,39 +346,65 @@ func TestFloatGuardDetectsInterfaceMethods(t *testing.T) {
 	}
 }
 
-// buildSource is one production Go file and the tags named by its build
-// constraints. The source is kept so every build variant can parse it.
+// buildSource is one production Go file and its build expression. The source
+// is kept so every build variant can parse it. cgo files are skipped because
+// go/types cannot import "C".
 type buildSource struct {
 	path string
+	dir  string
 	src  []byte
-	tags []string
+	expr constraint.Expr
 }
 
 // floatViolations parses and type-checks every production package under root.
 // go/types is required because Go infers float64 for expressions such as
 // `var saldo = 0.1` or `math.Sqrt(2)`, which contain no float identifier.
-// Complementary build-tag variants are checked separately so platform and
-// custom-tag files are never mixed in one type-check pass.
+// Build variants are derived from each file's constraint, so platform, custom
+// tags and dependency-only tags are covered without exponential enumeration.
 func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	ctxt := build.Default
 	ctxt.OpenFile = func(name string) (io.ReadCloser, error) {
 		return fsys.Open(filepath.ToSlash(name))
 	}
+	ctxt.BuildTags = append(ctxt.BuildTags, goflagsTags()...)
 
 	groups := map[string][]buildSource{}
-	err := fs.WalkDir(fsys, root, func(path string, entry fs.DirEntry, err error) error {
+	var allSources []buildSource
+	err := fs.WalkDir(fsys, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if entry.IsDir() {
+			if path != "." {
+				name := entry.Name()
+				if strings.HasPrefix(name, ".") || name == "vendor" || name == "testdata" {
+					return fs.SkipDir
+				}
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
 		src, err := fs.ReadFile(fsys, path)
 		if err != nil {
 			return err
 		}
+		imports, err := parser.ParseFile(token.NewFileSet(), path, src, parser.ImportsOnly)
+		if err != nil {
+			return err
+		}
+		for _, imp := range imports.Imports {
+			if imp.Path.Value == `"C"` {
+				return nil // cgo cannot be type-checked without preprocessing.
+			}
+		}
 		dir := pathpkg.Dir(path)
-		groups[dir] = append(groups[dir], buildSource{path: path, src: src, tags: buildTags(src)})
+		source := buildSource{path: path, dir: dir, src: src, expr: parseBuildExpr(src)}
+		allSources = append(allSources, source)
+		if dir == root || strings.HasPrefix(dir, root+"/") {
+			groups[dir] = append(groups[dir], source)
+		}
 		return nil
 	})
 	if err != nil {
@@ -328,8 +413,15 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	if len(groups) == 0 {
 		return nil, fmt.Errorf("no production Go files under %s", root)
 	}
+	if len(allSources) == 0 {
+		return nil, fmt.Errorf("no production Go files in the module")
+	}
 
 	fset := token.NewFileSet()
+	variants, err := buildVariants(ctxt, allSources)
+	if err != nil {
+		return nil, err
+	}
 	importers := map[string]types.Importer{}
 	importerFor := func(tags []string) (types.Importer, error) {
 		key := strings.Join(tags, ",")
@@ -360,10 +452,6 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		slices.SortFunc(sources, func(a, b buildSource) int {
 			return strings.Compare(a.path, b.path)
 		})
-		variants, err := buildVariants(ctxt, dir, sources)
-		if err != nil {
-			return nil, err
-		}
 		for _, variant := range variants {
 			var files []*ast.File
 			for _, source := range sources {
@@ -426,77 +514,55 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	return violations, nil
 }
 
-// buildVariants returns the current build context plus one context per
-// combination of custom tags that selects files the current context excludes.
-// The union of all tags in the package is enumerated, so a consumer file with
-// no tags is checked in the alpha+beta variant too. Files excluded only by
-// GOOS/GOARCH or toolchain tags are left to the platform running the test.
-func buildVariants(ctxt build.Context, dir string, sources []buildSource) ([]build.Context, error) {
+// buildVariants derives one context per file whose build expression needs
+// custom tags. The SAT walk returns a single satisfying assignment, so a
+// 12-way OR produces one variant rather than 4096. Tags come from every file
+// in the module, so a dependency whose API changes with alpha+beta is seen by
+// untagged consumers too.
+func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, error) {
 	variants := []build.Context{ctxt}
 	seen := map[string]bool{contextKey(ctxt): true}
 	platform := knownPlatformTags()
-
-	customSet := map[string]bool{}
 	for _, source := range sources {
-		for _, tag := range source.tags {
+		if source.expr == nil {
+			continue
+		}
+		assignment, ok := satisfy(source.expr, true, map[string]bool{})
+		if !ok {
+			continue
+		}
+		customSet := map[string]bool{}
+		mentioned := make([]string, 0, len(assignment))
+		for tag := range assignment {
+			mentioned = append(mentioned, tag)
 			if !isPlatformTag(tag, ctxt, platform) {
 				customSet[tag] = true
 			}
 		}
-	}
-	custom := make([]string, 0, len(customSet))
-	for tag := range customSet {
-		custom = append(custom, tag)
-	}
-	slices.Sort(custom)
-	if len(custom) == 0 {
-		return variants, nil
-	}
-	if len(custom) > 12 {
-		return nil, fmt.Errorf("%s: too many build tags (%d)", dir, len(custom))
-	}
-
-	baseMatch := make([]bool, len(sources))
-	for i, source := range sources {
-		match, err := ctxt.MatchFile(dir, pathpkg.Base(source.path))
-		if err != nil {
-			return nil, err
-		}
-		baseMatch[i] = match
-	}
-	for mask := 0; mask < 1<<len(custom); mask++ {
-		tags := make([]string, 0, len(ctxt.BuildTags)+len(custom))
+		slices.Sort(mentioned)
+		tags := make([]string, 0, len(ctxt.BuildTags)+len(customSet))
 		for _, tag := range ctxt.BuildTags {
 			if !customSet[tag] {
 				tags = append(tags, tag)
 			}
 		}
-		for i, tag := range custom {
-			if mask&(1<<i) != 0 {
+		for _, tag := range mentioned {
+			if customSet[tag] && assignment[tag] {
 				tags = append(tags, tag)
 			}
 		}
+		slices.Sort(tags)
 		candidate := ctxt
 		candidate.BuildTags = tags
 		key := contextKey(candidate)
 		if seen[key] {
 			continue
 		}
-		changed := false
-		for i, source := range sources {
-			if baseMatch[i] {
-				continue
-			}
-			match, err := candidate.MatchFile(dir, pathpkg.Base(source.path))
-			if err != nil {
-				return nil, err
-			}
-			if match {
-				changed = true
-				break
-			}
+		match, err := candidate.MatchFile(source.dir, pathpkg.Base(source.path))
+		if err != nil {
+			return nil, err
 		}
-		if !changed {
+		if !match {
 			continue
 		}
 		seen[key] = true
@@ -505,11 +571,100 @@ func buildVariants(ctxt build.Context, dir string, sources []buildSource) ([]bui
 	return variants, nil
 }
 
+// satisfy finds one assignment of build tags that makes expr equal want.
+func satisfy(expr constraint.Expr, want bool, assignment map[string]bool) (map[string]bool, bool) {
+	switch e := expr.(type) {
+	case *constraint.TagExpr:
+		if value, ok := assignment[e.Tag]; ok {
+			return assignment, value == want
+		}
+		next := cloneAssignment(assignment)
+		next[e.Tag] = want
+		return next, true
+	case *constraint.NotExpr:
+		return satisfy(e.X, !want, assignment)
+	case *constraint.AndExpr:
+		if want {
+			next, ok := satisfy(e.X, true, cloneAssignment(assignment))
+			if !ok {
+				return nil, false
+			}
+			return satisfy(e.Y, true, next)
+		}
+		if next, ok := satisfy(e.X, false, cloneAssignment(assignment)); ok {
+			return next, true
+		}
+		return satisfy(e.Y, false, cloneAssignment(assignment))
+	case *constraint.OrExpr:
+		if !want {
+			next, ok := satisfy(e.X, false, cloneAssignment(assignment))
+			if !ok {
+				return nil, false
+			}
+			return satisfy(e.Y, false, next)
+		}
+		if next, ok := satisfy(e.X, true, cloneAssignment(assignment)); ok {
+			return next, true
+		}
+		return satisfy(e.Y, true, cloneAssignment(assignment))
+	}
+	return nil, false
+}
+
+func cloneAssignment(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src)+1)
+	for tag, value := range src {
+		dst[tag] = value
+	}
+	return dst
+}
+
+// parseBuildExpr combines every //go:build or // +build line before package.
+func parseBuildExpr(src []byte) constraint.Expr {
+	var expr constraint.Expr
+	for _, line := range strings.Split(string(src), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "package ") {
+			break
+		}
+		parsed, err := constraint.Parse(line)
+		if err != nil || parsed == nil {
+			continue
+		}
+		if expr == nil {
+			expr = parsed
+		} else {
+			expr = &constraint.AndExpr{X: expr, Y: parsed}
+		}
+	}
+	return expr
+}
+
+// goflagsTags returns the tags selected by GOFLAGS, so file matching and
+// export data use the same configuration as the surrounding go command.
+func goflagsTags() []string {
+	for _, field := range strings.Fields(os.Getenv("GOFLAGS")) {
+		if strings.HasPrefix(field, "-tags=") {
+			var tags []string
+			for _, tag := range strings.Split(strings.TrimPrefix(field, "-tags="), ",") {
+				if tag != "" {
+					tags = append(tags, tag)
+				}
+			}
+			return tags
+		}
+	}
+	return nil
+}
+
 func isPlatformTag(tag string, ctxt build.Context, known map[string]bool) bool {
 	if known[tag] || slices.Contains(ctxt.ToolTags, tag) || slices.Contains(ctxt.ReleaseTags, tag) {
 		return true
 	}
-	for _, prefix := range []string{"goexperiment.", "amd64.v", "arm64.v"} {
+	for _, prefix := range []string{
+		"goexperiment.", "386.", "amd64.v", "arm.", "arm64.v", "mips.", "mips64.",
+		"ppc64.power", "riscv64.", "wasm.",
+	} {
 		if strings.HasPrefix(tag, prefix) {
 			return true
 		}
@@ -519,32 +674,6 @@ func isPlatformTag(tag string, ctxt build.Context, known map[string]bool) bool {
 
 func contextKey(ctxt build.Context) string {
 	return ctxt.GOOS + "/" + ctxt.GOARCH + "/" + strings.Join(ctxt.BuildTags, ",")
-}
-
-// buildTags returns every tag named by the file's //go:build or // +build
-// lines. Legacy builds may use several +build lines, so all of them are read.
-func buildTags(src []byte) []string {
-	set := map[string]bool{}
-	for _, line := range strings.Split(string(src), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "package ") {
-			break
-		}
-		expr, err := constraint.Parse(line)
-		if err != nil || expr == nil {
-			continue
-		}
-		collectBuildTags(expr, set)
-	}
-	if len(set) == 0 {
-		return nil
-	}
-	tags := make([]string, 0, len(set))
-	for tag := range set {
-		tags = append(tags, tag)
-	}
-	slices.Sort(tags)
-	return tags
 }
 
 var (
@@ -558,6 +687,7 @@ func knownPlatformTags() map[string]bool {
 	platformTagsOnce.Do(func() {
 		platformTags = map[string]bool{
 			"cgo": true, "unix": true, "boringcrypto": true,
+			"asan": true, "msan": true, "race": true,
 		}
 		for _, tag := range []string{
 			"aix", "android", "darwin", "dragonfly", "freebsd", "illumos", "ios",
@@ -581,30 +711,15 @@ func knownPlatformTags() map[string]bool {
 	return platformTags
 }
 
-func collectBuildTags(expr constraint.Expr, tags map[string]bool) {
-	switch expr := expr.(type) {
-	case *constraint.TagExpr:
-		tags[expr.Tag] = true
-	case *constraint.NotExpr:
-		collectBuildTags(expr.X, tags)
-	case *constraint.AndExpr:
-		collectBuildTags(expr.X, tags)
-		collectBuildTags(expr.Y, tags)
-	case *constraint.OrExpr:
-		collectBuildTags(expr.X, tags)
-		collectBuildTags(expr.Y, tags)
-	}
-}
-
 // moduleImporter builds a gc importer from the export data produced by the go
 // command for the given build tags. importer.Default cannot resolve module
 // dependencies, so the export files are collected with `go list -export`.
 func moduleImporter(fset *token.FileSet, tags []string) (types.Importer, error) {
-	args := []string{"list", "-export", "-deps", "-json"}
-	if len(tags) > 0 {
-		args = append(args, "-tags="+strings.Join(tags, ","))
+	args := []string{
+		"list", "-export", "-deps", "-json",
+		"-tags=" + strings.Join(tags, ","),
+		"./...",
 	}
-	args = append(args, "./...")
 	out, err := exec.Command("go", args...).Output()
 	if err != nil {
 		var exitErr *exec.ExitError

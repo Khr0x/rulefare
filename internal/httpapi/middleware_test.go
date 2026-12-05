@@ -113,25 +113,15 @@ func TestObserveLogsOneLinePerRequest(t *testing.T) {
 }
 
 func TestObserveDurationUsesMicroseconds(t *testing.T) {
-	const sleep = 1500 * time.Microsecond
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(sleep)
-	})
-	minimum := int64(sleep / time.Microsecond)
-	maximum := int64(100 * sleep / time.Microsecond)
-	subMillisecond := false
-	for i := 0; i < 5; i++ {
-		_, lines := do(t, h, httptest.NewRequest("GET", "/", nil))
-		got := logInt(t, accessLog(t, lines), "duration_us")
-		if got < minimum || got > maximum {
-			t.Fatalf("duration_us = %d, want between %d and %d microseconds", got, minimum, maximum)
-		}
-		if got%1000 != 0 {
-			subMillisecond = true
-		}
+	old := elapsedSince
+	elapsedSince = func(time.Time) time.Duration {
+		return 1500*time.Microsecond + 250*time.Nanosecond
 	}
-	if !subMillisecond {
-		t.Fatal("duration_us has only millisecond resolution")
+	defer func() { elapsedSince = old }()
+
+	_, lines := do(t, hello, httptest.NewRequest("GET", "/", nil))
+	if got := logInt(t, accessLog(t, lines), "duration_us"); got != 1500 {
+		t.Fatalf("duration_us = %d, want exactly 1500 microseconds", got)
 	}
 }
 
