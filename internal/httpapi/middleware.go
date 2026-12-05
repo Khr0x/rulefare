@@ -23,8 +23,12 @@ const (
 // successful requests are logged at debug level to keep logs readable.
 var probePaths = map[string]bool{"/healthz": true, "/readyz": true}
 
-// elapsedSince is time.Since, replaceable in tests to pin the logged duration.
-var elapsedSince = time.Since
+var (
+	// elapsedSince is time.Since, replaceable in tests to pin the duration.
+	elapsedSince = time.Since
+	// now is time.Now, replaceable in tests to pin the request start.
+	now = time.Now
+)
 
 // A caller-supplied request ID is kept only if it is short and plain, so it
 // cannot inject content into logs or headers.
@@ -74,7 +78,7 @@ func Traceparent(ctx context.Context) string {
 // bodies, which may carry credentials or personal data.
 func observe(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
+		start := now()
 		info := &requestInfo{
 			requestID: r.Header.Get(headerRequestID),
 			traceID:   traceID(r.Header.Get(headerTraceparent)),

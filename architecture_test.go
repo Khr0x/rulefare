@@ -249,7 +249,10 @@ func TestFloatGuardChecksCombinedBuildTags(t *testing.T) {
 	}
 }
 
-func TestFloatGuardSkipsCgoFiles(t *testing.T) {
+func TestFloatGuardScansCgoFileFloats(t *testing.T) {
+	if os.Getenv("CGO_ENABLED") == "0" {
+		t.Skip("cgo disabled")
+	}
 	fsys := fstest.MapFS{
 		"internal/probe/probe.go": {Data: []byte("package probe\n")},
 		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* #include <stdlib.h> */\nimport \"C\"\n\nvar cgoValue float64\n")},
@@ -257,6 +260,22 @@ func TestFloatGuardSkipsCgoFiles(t *testing.T) {
 	found, err := floatViolations(fsys, "internal")
 	if err != nil {
 		t.Fatalf("cgo file: %v", err)
+	}
+	want := []string{"internal/probe/cgo.go:6: float64"}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
+	}
+}
+
+func TestFloatGuardIgnoresUnderscoreFiles(t *testing.T) {
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go":    {Data: []byte("package probe\n")},
+		"internal/probe/_scratch.go": {Data: []byte("this is not valid Go")},
+		"_scratch.go":                {Data: []byte("this is not valid Go")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("ignored file: %v", err)
 	}
 	if len(found) != 0 {
 		t.Fatalf("float violations = %q, want none", found)
@@ -302,10 +321,71 @@ func TestBuildVariantsUseModuleWideTags(t *testing.T) {
 }
 
 func TestGoflagsTags(t *testing.T) {
-	t.Setenv("GOFLAGS", "-mod=mod -tags=alpha,beta")
-	if got := goflagsTags(); !slices.Equal(got, []string{"alpha", "beta"}) {
-		t.Fatalf("goflagsTags = %q, want [alpha beta]", got)
+	t.Setenv("GOFLAGS", "-mod=mod -tags=alpha -tags=beta")
+	if got := goflagsTags(); !slices.Equal(got, []string{"beta"}) {
+		t.Fatalf("goflagsTags = %q, want [beta]", got)
 	}
+}
+
+func TestBuildTagSolutionsBacktrack(t *testing.T) {
+	expr := parseBuildExpr([]byte("//go:build (alpha || beta) && !alpha\n\npackage probe\n"))
+	sols := solutions(expr, true, map[string]bool{}, func(string) bool { return false }, func(string) bool { return false })
+	found := false
+	for _, sol := range sols {
+		if sol["beta"] && !sol["alpha"] {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("solutions = %v, want beta without alpha", sols)
+	}
+
+	platformExpr := parseBuildExpr([]byte("//go:build windows || beta\n\npackage probe\n"))
+	platformSols := solutions(
+		platformExpr, true, map[string]bool{},
+		func(tag string) bool { return tag == "windows" },
+		func(tag string) bool { return false },
+	)
+	found = false
+	for _, sol := range platformSols {
+		if sol["beta"] {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("solutions = %v, want beta when windows is inactive", platformSols)
+	}
+}
+
+func TestBuildVariantsMergeConsumerAndDependencyTags(t *testing.T) {
+	consumer := buildSource{
+		path: "internal/consumer/consumer.go",
+		dir:  "internal/consumer",
+		expr: parseBuildExpr([]byte("//go:build alpha\n\npackage consumer\n")),
+	}
+	provider := buildSource{
+		path: "pkg/rates/rates.go",
+		dir:  "pkg/rates",
+		expr: parseBuildExpr([]byte("//go:build beta\n\npackage rates\n")),
+	}
+	fsys := fstest.MapFS{
+		consumer.path: {Data: []byte("//go:build alpha\n\npackage consumer\n")},
+		provider.path: {Data: []byte("//go:build beta\n\npackage rates\n")},
+	}
+	ctxt := build.Default
+	ctxt.OpenFile = func(name string) (io.ReadCloser, error) {
+		return fsys.Open(filepath.ToSlash(name))
+	}
+	variants, err := buildVariants(ctxt, []buildSource{consumer, provider})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, variant := range variants {
+		if slices.Contains(variant.BuildTags, "alpha") && slices.Contains(variant.BuildTags, "beta") {
+			return
+		}
+	}
+	t.Fatalf("variants = %v, want one with alpha and beta", variants)
 }
 
 func TestFloatGuardChecksBuildTagVariants(t *testing.T) {
@@ -354,6 +434,7 @@ type buildSource struct {
 	dir  string
 	src  []byte
 	expr constraint.Expr
+	cgo  bool
 }
 
 // floatViolations parses and type-checks every production package under root.
@@ -366,6 +447,12 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	ctxt.OpenFile = func(name string) (io.ReadCloser, error) {
 		return fsys.Open(filepath.ToSlash(name))
 	}
+	switch os.Getenv("CGO_ENABLED") {
+	case "0":
+		ctxt.CgoEnabled = false
+	case "1":
+		ctxt.CgoEnabled = true
+	}
 	ctxt.BuildTags = append(ctxt.BuildTags, goflagsTags()...)
 
 	groups := map[string][]buildSource{}
@@ -377,7 +464,7 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		if entry.IsDir() {
 			if path != "." {
 				name := entry.Name()
-				if strings.HasPrefix(name, ".") || name == "vendor" || name == "testdata" {
+				if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "vendor" || name == "testdata" {
 					return fs.SkipDir
 				}
 			}
@@ -385,6 +472,10 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		}
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
+		}
+		base := pathpkg.Base(path)
+		if strings.HasPrefix(base, "_") || strings.HasPrefix(base, ".") {
+			return nil // go build ignores these files.
 		}
 		src, err := fs.ReadFile(fsys, path)
 		if err != nil {
@@ -394,13 +485,14 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		if err != nil {
 			return err
 		}
+		importsC := false
 		for _, imp := range imports.Imports {
 			if imp.Path.Value == `"C"` {
-				return nil // cgo cannot be type-checked without preprocessing.
+				importsC = true
 			}
 		}
 		dir := pathpkg.Dir(path)
-		source := buildSource{path: path, dir: dir, src: src, expr: parseBuildExpr(src)}
+		source := buildSource{path: path, dir: dir, src: src, expr: parseBuildExpr(src), cgo: importsC}
 		allSources = append(allSources, source)
 		if dir == root || strings.HasPrefix(dir, root+"/") {
 			groups[dir] = append(groups[dir], source)
@@ -462,6 +554,10 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 				if !match {
 					continue
 				}
+				if source.cgo {
+					scanCgoFloats(seen, &found, fset, source)
+					continue
+				}
 				file, err := parser.ParseFile(fset, source.path, source.src, parser.SkipObjectResolution)
 				if err != nil {
 					return nil, err
@@ -514,101 +610,182 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	return violations, nil
 }
 
-// buildVariants derives one context per file whose build expression needs
-// custom tags. The SAT walk returns a single satisfying assignment, so a
-// 12-way OR produces one variant rather than 4096. Tags come from every file
-// in the module, so a dependency whose API changes with alpha+beta is seen by
-// untagged consumers too.
+// buildVariants derives contexts from one or more satisfying tag assignments
+// per file, plus compatible merges. A consumer tagged alpha and a dependency
+// tagged beta are therefore checked together. Platform tags are fixed to the
+// running toolchain instead of being forced, so impossible arm/GOOS
+// combinations never appear.
 func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, error) {
-	variants := []build.Context{ctxt}
-	seen := map[string]bool{contextKey(ctxt): true}
-	platform := knownPlatformTags()
+	known := knownPlatformTags()
+	isPlatform := func(tag string) bool { return isPlatformTag(tag, ctxt, known) }
+	active := func(tag string) bool { return activeTag(tag, ctxt) }
+	var assignments []map[string]bool
+	seenAssignments := map[string]bool{}
 	for _, source := range sources {
 		if source.expr == nil {
 			continue
 		}
-		assignment, ok := satisfy(source.expr, true, map[string]bool{})
-		if !ok {
-			continue
-		}
-		customSet := map[string]bool{}
-		mentioned := make([]string, 0, len(assignment))
-		for tag := range assignment {
-			mentioned = append(mentioned, tag)
-			if !isPlatformTag(tag, ctxt, platform) {
-				customSet[tag] = true
+		count := 0
+		for _, assignment := range solutions(source.expr, true, map[string]bool{}, isPlatform, active) {
+			candidate := contextFor(ctxt, assignment, isPlatform)
+			match, err := candidate.MatchFile(source.dir, pathpkg.Base(source.path))
+			if err != nil {
+				return nil, err
+			}
+			if !match {
+				continue
+			}
+			key := contextKey(candidate)
+			if !seenAssignments[key] {
+				seenAssignments[key] = true
+				assignments = append(assignments, assignment)
+			}
+			count++
+			if count == 4 {
+				break
 			}
 		}
-		slices.Sort(mentioned)
-		tags := make([]string, 0, len(ctxt.BuildTags)+len(customSet))
-		for _, tag := range ctxt.BuildTags {
-			if !customSet[tag] {
-				tags = append(tags, tag)
-			}
-		}
-		for _, tag := range mentioned {
-			if customSet[tag] && assignment[tag] {
-				tags = append(tags, tag)
-			}
-		}
-		slices.Sort(tags)
-		candidate := ctxt
-		candidate.BuildTags = tags
+	}
+
+	variants := []build.Context{ctxt}
+	seenContexts := map[string]bool{contextKey(ctxt): true}
+	add := func(assignment map[string]bool) {
+		candidate := contextFor(ctxt, assignment, isPlatform)
 		key := contextKey(candidate)
-		if seen[key] {
-			continue
+		if seenContexts[key] {
+			return
 		}
-		match, err := candidate.MatchFile(source.dir, pathpkg.Base(source.path))
-		if err != nil {
-			return nil, err
-		}
-		if !match {
-			continue
-		}
-		seen[key] = true
+		seenContexts[key] = true
 		variants = append(variants, candidate)
+	}
+	for _, assignment := range assignments {
+		add(assignment)
+	}
+	merged := map[string]bool{}
+	for _, assignment := range assignments {
+		if next, ok := mergeAssignments(merged, assignment, isPlatform); ok {
+			merged = next
+		}
+	}
+	if len(merged) > 0 {
+		add(merged)
+	}
+	for i := 0; i < len(assignments) && i < 32; i++ {
+		for j := i + 1; j < len(assignments) && j < 32; j++ {
+			if next, ok := mergeAssignments(assignments[i], assignments[j], isPlatform); ok {
+				add(next)
+			}
+		}
 	}
 	return variants, nil
 }
 
-// satisfy finds one assignment of build tags that makes expr equal want.
-func satisfy(expr constraint.Expr, want bool, assignment map[string]bool) (map[string]bool, bool) {
+const maxSolutions = 16
+
+// solutions enumerates tag assignments that make expr equal want. Platform
+// tags are evaluated from the running toolchain, never assigned, which prunes
+// impossible variants such as windows||beta on Linux or arm.7&&!arm.6.
+func solutions(expr constraint.Expr, want bool, assignment map[string]bool, isPlatform func(string) bool, active func(string) bool) []map[string]bool {
 	switch e := expr.(type) {
 	case *constraint.TagExpr:
+		if isPlatform(e.Tag) {
+			if active(e.Tag) == want {
+				return []map[string]bool{cloneAssignment(assignment)}
+			}
+			return nil
+		}
 		if value, ok := assignment[e.Tag]; ok {
-			return assignment, value == want
+			if value == want {
+				return []map[string]bool{cloneAssignment(assignment)}
+			}
+			return nil
 		}
-		next := cloneAssignment(assignment)
-		next[e.Tag] = want
-		return next, true
+		var out []map[string]bool
+		for _, value := range []bool{want, !want} {
+			next := cloneAssignment(assignment)
+			next[e.Tag] = value
+			out = append(out, next)
+		}
+		return out
 	case *constraint.NotExpr:
-		return satisfy(e.X, !want, assignment)
+		return solutions(e.X, !want, assignment, isPlatform, active)
 	case *constraint.AndExpr:
+		var out []map[string]bool
 		if want {
-			next, ok := satisfy(e.X, true, cloneAssignment(assignment))
-			if !ok {
-				return nil, false
+			for _, left := range solutions(e.X, true, assignment, isPlatform, active) {
+				for _, right := range solutions(e.Y, true, left, isPlatform, active) {
+					out = append(out, right)
+					if len(out) >= maxSolutions {
+						return out
+					}
+				}
 			}
-			return satisfy(e.Y, true, next)
+		} else {
+			out = append(out, solutions(e.X, false, assignment, isPlatform, active)...)
+			out = append(out, solutions(e.Y, false, assignment, isPlatform, active)...)
 		}
-		if next, ok := satisfy(e.X, false, cloneAssignment(assignment)); ok {
-			return next, true
+		if len(out) > maxSolutions {
+			out = out[:maxSolutions]
 		}
-		return satisfy(e.Y, false, cloneAssignment(assignment))
+		return out
 	case *constraint.OrExpr:
-		if !want {
-			next, ok := satisfy(e.X, false, cloneAssignment(assignment))
-			if !ok {
-				return nil, false
+		var out []map[string]bool
+		if want {
+			out = append(out, solutions(e.X, true, assignment, isPlatform, active)...)
+			out = append(out, solutions(e.Y, true, assignment, isPlatform, active)...)
+		} else {
+			for _, left := range solutions(e.X, false, assignment, isPlatform, active) {
+				for _, right := range solutions(e.Y, false, left, isPlatform, active) {
+					out = append(out, right)
+					if len(out) >= maxSolutions {
+						return out
+					}
+				}
 			}
-			return satisfy(e.Y, false, next)
 		}
-		if next, ok := satisfy(e.X, true, cloneAssignment(assignment)); ok {
-			return next, true
+		if len(out) > maxSolutions {
+			out = out[:maxSolutions]
 		}
-		return satisfy(e.Y, true, cloneAssignment(assignment))
+		return out
 	}
-	return nil, false
+	return nil
+}
+
+func contextFor(base build.Context, assignment map[string]bool, isPlatform func(string) bool) build.Context {
+	mentioned := map[string]bool{}
+	for tag := range assignment {
+		mentioned[tag] = true
+	}
+	tags := make([]string, 0, len(base.BuildTags)+len(assignment))
+	for _, tag := range base.BuildTags {
+		if !mentioned[tag] {
+			tags = append(tags, tag)
+		}
+	}
+	for tag, value := range assignment {
+		if isPlatform(tag) || !value {
+			continue
+		}
+		tags = append(tags, tag)
+	}
+	slices.Sort(tags)
+	candidate := base
+	candidate.BuildTags = tags
+	return candidate
+}
+
+func mergeAssignments(a, b map[string]bool, isPlatform func(string) bool) (map[string]bool, bool) {
+	merged := cloneAssignment(a)
+	for tag, value := range b {
+		if isPlatform(tag) {
+			continue
+		}
+		if old, ok := merged[tag]; ok && old != value {
+			return nil, false
+		}
+		merged[tag] = value
+	}
+	return merged, true
 }
 
 func cloneAssignment(src map[string]bool) map[string]bool {
@@ -617,6 +794,77 @@ func cloneAssignment(src map[string]bool) map[string]bool {
 		dst[tag] = value
 	}
 	return dst
+}
+
+var unixOS = map[string]bool{
+	"aix": true, "android": true, "darwin": true, "dragonfly": true, "freebsd": true,
+	"hurd": true, "illumos": true, "ios": true, "linux": true, "netbsd": true,
+	"openbsd": true, "solaris": true,
+}
+
+// activeTag mirrors go/build's tag matching for toolchain-selected tags.
+func activeTag(tag string, ctxt build.Context) bool {
+	if ctxt.CgoEnabled && tag == "cgo" {
+		return true
+	}
+	if tag == ctxt.GOOS || tag == ctxt.GOARCH || tag == ctxt.Compiler {
+		return true
+	}
+	if ctxt.GOOS == "android" && tag == "linux" {
+		return true
+	}
+	if ctxt.GOOS == "illumos" && tag == "solaris" {
+		return true
+	}
+	if ctxt.GOOS == "ios" && tag == "darwin" {
+		return true
+	}
+	if tag == "unix" {
+		return unixOS[ctxt.GOOS]
+	}
+	return slices.Contains(ctxt.ToolTags, tag) ||
+		slices.Contains(ctxt.ReleaseTags, tag) ||
+		slices.Contains(ctxt.BuildTags, tag)
+}
+
+// scanCgoFloats inspects cgo files without importing "C": go/types cannot
+// process cgo, but explicit float types and simple inferred literals are still
+// visible in the AST.
+func scanCgoFloats(seen map[floatViolation]bool, found *[]floatViolation, fset *token.FileSet, source buildSource) {
+	file, err := parser.ParseFile(fset, source.path, source.src, parser.SkipObjectResolution)
+	if err != nil {
+		return
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.Ident:
+			if node.Name == "float32" || node.Name == "float64" {
+				addFloatViolation(seen, found, fset, node.Pos(), node.Name)
+			}
+		case *ast.ValueSpec:
+			if node.Type == nil {
+				for _, value := range node.Values {
+					if floatLiteral(value) {
+						addFloatViolation(seen, found, fset, value.Pos(), "float64")
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if node.Tok == token.DEFINE {
+				for _, value := range node.Rhs {
+					if floatLiteral(value) {
+						addFloatViolation(seen, found, fset, value.Pos(), "float64")
+					}
+				}
+			}
+		}
+		return true
+	})
+}
+
+func floatLiteral(expr ast.Expr) bool {
+	lit, ok := expr.(*ast.BasicLit)
+	return ok && lit.Kind == token.FLOAT
 }
 
 // parseBuildExpr combines every //go:build or // +build line before package.
@@ -643,18 +891,18 @@ func parseBuildExpr(src []byte) constraint.Expr {
 // goflagsTags returns the tags selected by GOFLAGS, so file matching and
 // export data use the same configuration as the surrounding go command.
 func goflagsTags() []string {
+	var tags []string
 	for _, field := range strings.Fields(os.Getenv("GOFLAGS")) {
 		if strings.HasPrefix(field, "-tags=") {
-			var tags []string
+			tags = nil
 			for _, tag := range strings.Split(strings.TrimPrefix(field, "-tags="), ",") {
 				if tag != "" {
 					tags = append(tags, tag)
 				}
 			}
-			return tags
 		}
 	}
-	return nil
+	return tags
 }
 
 func isPlatformTag(tag string, ctxt build.Context, known map[string]bool) bool {

@@ -113,13 +113,23 @@ func TestObserveLogsOneLinePerRequest(t *testing.T) {
 }
 
 func TestObserveDurationUsesMicroseconds(t *testing.T) {
-	old := elapsedSince
-	elapsedSince = func(time.Time) time.Duration {
+	fixed := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	var gotStart time.Time
+	oldNow, oldSince := now, elapsedSince
+	now = func() time.Time { return fixed }
+	elapsedSince = func(start time.Time) time.Duration {
+		gotStart = start
 		return 1500*time.Microsecond + 250*time.Nanosecond
 	}
-	defer func() { elapsedSince = old }()
+	defer func() {
+		now = oldNow
+		elapsedSince = oldSince
+	}()
 
 	_, lines := do(t, hello, httptest.NewRequest("GET", "/", nil))
+	if gotStart != fixed {
+		t.Fatalf("elapsedSince start = %v, want %v", gotStart, fixed)
+	}
 	if got := logInt(t, accessLog(t, lines), "duration_us"); got != 1500 {
 		t.Fatalf("duration_us = %d, want exactly 1500 microseconds", got)
 	}
