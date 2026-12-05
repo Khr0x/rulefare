@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -113,26 +114,19 @@ func TestObserveLogsOneLinePerRequest(t *testing.T) {
 }
 
 func TestObserveDurationUsesMicroseconds(t *testing.T) {
-	fixed := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
-	var gotStart time.Time
-	oldNow, oldSince := now, elapsedSince
-	now = func() time.Time { return fixed }
-	elapsedSince = func(start time.Time) time.Duration {
-		gotStart = start
-		return 1500*time.Microsecond + 250*time.Nanosecond
-	}
-	defer func() {
-		now = oldNow
-		elapsedSince = oldSince
-	}()
-
-	_, lines := do(t, hello, httptest.NewRequest("GET", "/", nil))
-	if gotStart != fixed {
-		t.Fatalf("elapsedSince start = %v, want %v", gotStart, fixed)
-	}
-	if got := logInt(t, accessLog(t, lines), "duration_us"); got != 1500 {
-		t.Fatalf("duration_us = %d, want exactly 1500 microseconds", got)
-	}
+	// synctest provides a fake clock: the handler's sleep advances it by
+	// exactly 1500us250ns, so duration_us must be exactly 1500. Capturing the
+	// start time after serving the request would log 0 instead.
+	synctest.Test(t, func(t *testing.T) {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(1500*time.Microsecond + 250*time.Nanosecond)
+			io.WriteString(w, "hello")
+		})
+		_, lines := do(t, h, httptest.NewRequest("GET", "/", nil))
+		if got := logInt(t, accessLog(t, lines), "duration_us"); got != 1500 {
+			t.Fatalf("duration_us = %d, want exactly 1500 microseconds", got)
+		}
+	})
 }
 
 func TestObserveRequestID(t *testing.T) {

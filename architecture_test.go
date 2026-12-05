@@ -253,15 +253,65 @@ func TestFloatGuardScansCgoFileFloats(t *testing.T) {
 	if os.Getenv("CGO_ENABLED") == "0" {
 		t.Skip("cgo disabled")
 	}
+	// Rate is inferred as float64 from math.Sqrt(2) inside a cgo file, and
+	// Uses references Count, which is declared in that same cgo file.
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {Data: []byte("package probe\n\nvar Uses = Count + 1\n")},
+		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* #include <stdlib.h> */\nimport \"C\"\nimport \"math\"\n\nvar Rate = math.Sqrt(2)\nvar Count = 3\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("cgo file: %v", err)
+	}
+	want := []string{"internal/probe/cgo.go:7: float64"}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
+	}
+}
+
+func TestFloatGuardSkipsCgoWhenDisabled(t *testing.T) {
+	t.Setenv("CGO_ENABLED", "0")
 	fsys := fstest.MapFS{
 		"internal/probe/probe.go": {Data: []byte("package probe\n")},
 		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* #include <stdlib.h> */\nimport \"C\"\n\nvar cgoValue float64\n")},
 	}
 	found, err := floatViolations(fsys, "internal")
 	if err != nil {
-		t.Fatalf("cgo file: %v", err)
+		t.Fatalf("cgo file with CGO_ENABLED=0: %v", err)
 	}
-	want := []string{"internal/probe/cgo.go:6: float64"}
+	if len(found) != 0 {
+		t.Fatalf("float violations = %q, want none", found)
+	}
+}
+
+func TestFloatGuardIgnoresIgnoreTagFile(t *testing.T) {
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {Data: []byte("package probe\n")},
+		"internal/probe/gen.go":   {Data: []byte("//go:build ignore\n\npackage probe\n\nvar generated float64\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("ignore-tagged file: %v", err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("float violations = %q, want none", found)
+	}
+}
+
+func TestFloatGuardChecksTripleTagCombination(t *testing.T) {
+	fsys := fstest.MapFS{
+		"internal/cross/cross.go":    {Data: []byte("package cross\n\nvar saldo = value()\n")},
+		"internal/cross/default.go":  {Data: []byte("//go:build !(alpha && beta && gamma)\n\npackage cross\n\nfunc value() int64 { return 0 }\n")},
+		"internal/cross/combined.go": {Data: []byte("//go:build alpha && beta && gamma\n\npackage cross\n\nfunc value() float64 { return 0 }\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"internal/cross/combined.go:5: float64",
+		"internal/cross/cross.go:3: float64",
+	}
 	if !slices.Equal(found, want) {
 		t.Fatalf("float violations = %q, want %q", found, want)
 	}
@@ -321,9 +371,13 @@ func TestBuildVariantsUseModuleWideTags(t *testing.T) {
 }
 
 func TestGoflagsTags(t *testing.T) {
-	t.Setenv("GOFLAGS", "-mod=mod -tags=alpha -tags=beta")
-	if got := goflagsTags(); !slices.Equal(got, []string{"beta"}) {
-		t.Fatalf("goflagsTags = %q, want [beta]", got)
+	t.Setenv("GOFLAGS", "-mod=mod -tags=alpha --tags=i")
+	if got := goflagsTags(); !slices.Equal(got, []string{"i"}) {
+		t.Fatalf("goflagsTags = %q, want [i]", got)
+	}
+	t.Setenv("GOFLAGS", "--tags alpha -tags beta,gamma")
+	if got := goflagsTags(); !slices.Equal(got, []string{"beta", "gamma"}) {
+		t.Fatalf("goflagsTags = %q, want [beta gamma]", got)
 	}
 }
 
@@ -354,6 +408,26 @@ func TestBuildTagSolutionsBacktrack(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("solutions = %v, want beta when windows is inactive", platformSols)
+	}
+
+	// Only the ninth alternative survives the negations; a capped search that
+	// stops after a few alternatives would miss it.
+	lastExpr := parseBuildExpr([]byte("//go:build (a || b || c || d || e || f || g || h || i) && !a && !b && !c && !d && !e && !f && !g && !h\n\npackage probe\n"))
+	lastSols := solutions(lastExpr, true, map[string]bool{}, func(string) bool { return false }, func(string) bool { return false })
+	found = false
+	for _, sol := range lastSols {
+		if sol["i"] {
+			only := true
+			for _, tag := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+				if sol[tag] {
+					only = false
+				}
+			}
+			found = only
+		}
+	}
+	if !found {
+		t.Fatalf("solutions = %v, want the last alternative i alone", lastSols)
 	}
 }
 
@@ -427,8 +501,8 @@ func TestFloatGuardDetectsInterfaceMethods(t *testing.T) {
 }
 
 // buildSource is one production Go file and its build expression. The source
-// is kept so every build variant can parse it. cgo files are skipped because
-// go/types cannot import "C".
+// is kept so every build variant can parse it. cgo files are rewritten before
+// type-checking because go/types cannot import "C".
 type buildSource struct {
 	path string
 	dir  string
@@ -546,6 +620,8 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		})
 		for _, variant := range variants {
 			var files []*ast.File
+			var matched []buildSource
+			hasCgo := false
 			for _, source := range sources {
 				match, err := variant.MatchFile(dir, pathpkg.Base(source.path))
 				if err != nil {
@@ -554,12 +630,26 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 				if !match {
 					continue
 				}
+				src := source.src
 				if source.cgo {
-					scanCgoFloats(seen, &found, fset, source)
-					continue
+					if !variant.CgoEnabled {
+						continue // go build excludes cgo files when disabled.
+					}
+					hasCgo = true
+					if stripped, err := stripCgo(source.src); err == nil {
+						src = stripped
+					}
 				}
-				file, err := parser.ParseFile(fset, source.path, source.src, parser.SkipObjectResolution)
+				matched = append(matched, source)
+				file, err := parser.ParseFile(fset, source.path, src, parser.SkipObjectResolution)
 				if err != nil {
+					if hasCgo {
+						for _, m := range matched {
+							scanCgoFloats(seen, &found, fset, m)
+						}
+						files = nil
+						break
+					}
 					return nil, err
 				}
 				files = append(files, file)
@@ -577,7 +667,15 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 			}
 			conf := types.Config{Importer: imp}
 			if _, err := conf.Check(module+"/"+dir, fset, files, info); err != nil {
-				return nil, fmt.Errorf("type-check %s: %w", dir, err)
+				if !hasCgo {
+					return nil, fmt.Errorf("type-check %s: %w", dir, err)
+				}
+				// The cgo rewriting could not handle this file; fall back to
+				// scanning the original sources instead of failing the guard.
+				for _, m := range matched {
+					scanCgoFloats(seen, &found, fset, m)
+				}
+				continue
 			}
 			for expr, tv := range info.Types {
 				for _, name := range checker.names(tv.Type) {
@@ -610,81 +708,94 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	return violations, nil
 }
 
-// buildVariants derives contexts from one or more satisfying tag assignments
-// per file, plus compatible merges. A consumer tagged alpha and a dependency
-// tagged beta are therefore checked together. Platform tags are fixed to the
-// running toolchain instead of being forced, so impossible arm/GOOS
-// combinations never appear.
+// buildVariants derives contexts from the satisfying assignments of every
+// file in the module, plus every compatible merge of them. The merge closure
+// is computed to a fixed point, so combinations of any length (alpha alone,
+// alpha+beta, alpha+beta+gamma across consumer and dependency files) are
+// checked together. Platform tags and the conventional "ignore" tag are
+// fixed to the running toolchain instead of being forced, so impossible
+// arm/GOOS combinations and //go:build ignore files never produce variants.
 func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, error) {
 	known := knownPlatformTags()
-	isPlatform := func(tag string) bool { return isPlatformTag(tag, ctxt, known) }
-	active := func(tag string) bool { return activeTag(tag, ctxt) }
+	isPlatform := func(tag string) bool { return tag == "ignore" || isPlatformTag(tag, ctxt, known) }
+	active := func(tag string) bool { return tag != "ignore" && activeTag(tag, ctxt) }
+
+	base := ctxt
+	base.BuildTags = slices.DeleteFunc(slices.Clone(ctxt.BuildTags), func(tag string) bool {
+		return tag == "ignore"
+	})
+
 	var assignments []map[string]bool
 	seenAssignments := map[string]bool{}
+	addAssignment := func(assignment map[string]bool) bool {
+		key := assignmentKey(assignment)
+		if seenAssignments[key] {
+			return false
+		}
+		seenAssignments[key] = true
+		assignments = append(assignments, assignment)
+		return true
+	}
 	for _, source := range sources {
 		if source.expr == nil {
 			continue
 		}
-		count := 0
 		for _, assignment := range solutions(source.expr, true, map[string]bool{}, isPlatform, active) {
-			candidate := contextFor(ctxt, assignment, isPlatform)
+			candidate := contextFor(base, assignment, isPlatform)
 			match, err := candidate.MatchFile(source.dir, pathpkg.Base(source.path))
 			if err != nil {
 				return nil, err
 			}
-			if !match {
-				continue
-			}
-			key := contextKey(candidate)
-			if !seenAssignments[key] {
-				seenAssignments[key] = true
-				assignments = append(assignments, assignment)
-			}
-			count++
-			if count == 4 {
-				break
+			if match {
+				addAssignment(assignment)
 			}
 		}
 	}
 
-	variants := []build.Context{ctxt}
-	seenContexts := map[string]bool{contextKey(ctxt): true}
-	add := func(assignment map[string]bool) {
-		candidate := contextFor(ctxt, assignment, isPlatform)
+	// Merge closure: newly merged assignments are appended and merged again,
+	// so chains of any length are reached without an arbitrary assignment cap.
+	for i := 0; i < len(assignments); i++ {
+		for j := i + 1; j < len(assignments); j++ {
+			if merged, ok := mergeAssignments(assignments[i], assignments[j], isPlatform); ok {
+				addAssignment(merged)
+			}
+		}
+	}
+
+	variants := []build.Context{base}
+	seenContexts := map[string]bool{contextKey(base): true}
+	for _, assignment := range assignments {
+		candidate := contextFor(base, assignment, isPlatform)
 		key := contextKey(candidate)
 		if seenContexts[key] {
-			return
+			continue
 		}
 		seenContexts[key] = true
 		variants = append(variants, candidate)
 	}
-	for _, assignment := range assignments {
-		add(assignment)
-	}
-	merged := map[string]bool{}
-	for _, assignment := range assignments {
-		if next, ok := mergeAssignments(merged, assignment, isPlatform); ok {
-			merged = next
-		}
-	}
-	if len(merged) > 0 {
-		add(merged)
-	}
-	for i := 0; i < len(assignments) && i < 32; i++ {
-		for j := i + 1; j < len(assignments) && j < 32; j++ {
-			if next, ok := mergeAssignments(assignments[i], assignments[j], isPlatform); ok {
-				add(next)
-			}
-		}
-	}
 	return variants, nil
 }
 
-const maxSolutions = 16
+func assignmentKey(assignment map[string]bool) string {
+	tags := make([]string, 0, len(assignment))
+	for tag, value := range assignment {
+		if value {
+			tags = append(tags, tag+"=1")
+		} else {
+			tags = append(tags, tag+"=0")
+		}
+	}
+	slices.Sort(tags)
+	return strings.Join(tags, ",")
+}
 
-// solutions enumerates tag assignments that make expr equal want. Platform
-// tags are evaluated from the running toolchain, never assigned, which prunes
-// impossible variants such as windows||beta on Linux or arm.7&&!arm.6.
+// solutions enumerates the tag assignments that make expr equal want, with
+// backtracking: when a branch conflicts with a later constraint it yields no
+// solutions and the caller tries the next branch. An unassigned tag is forced
+// to the wanted value, so an Or over nine alternatives yields nine solutions
+// rather than an exponential enumeration. Platform tags are evaluated from
+// the running toolchain, never assigned, which prunes impossible variants
+// such as windows||beta on Linux or arm.7&&!arm.6.
 func solutions(expr constraint.Expr, want bool, assignment map[string]bool, isPlatform func(string) bool, active func(string) bool) []map[string]bool {
 	switch e := expr.(type) {
 	case *constraint.TagExpr:
@@ -700,32 +811,20 @@ func solutions(expr constraint.Expr, want bool, assignment map[string]bool, isPl
 			}
 			return nil
 		}
-		var out []map[string]bool
-		for _, value := range []bool{want, !want} {
-			next := cloneAssignment(assignment)
-			next[e.Tag] = value
-			out = append(out, next)
-		}
-		return out
+		next := cloneAssignment(assignment)
+		next[e.Tag] = want
+		return []map[string]bool{next}
 	case *constraint.NotExpr:
 		return solutions(e.X, !want, assignment, isPlatform, active)
 	case *constraint.AndExpr:
 		var out []map[string]bool
 		if want {
 			for _, left := range solutions(e.X, true, assignment, isPlatform, active) {
-				for _, right := range solutions(e.Y, true, left, isPlatform, active) {
-					out = append(out, right)
-					if len(out) >= maxSolutions {
-						return out
-					}
-				}
+				out = append(out, solutions(e.Y, true, left, isPlatform, active)...)
 			}
 		} else {
 			out = append(out, solutions(e.X, false, assignment, isPlatform, active)...)
 			out = append(out, solutions(e.Y, false, assignment, isPlatform, active)...)
-		}
-		if len(out) > maxSolutions {
-			out = out[:maxSolutions]
 		}
 		return out
 	case *constraint.OrExpr:
@@ -735,16 +834,8 @@ func solutions(expr constraint.Expr, want bool, assignment map[string]bool, isPl
 			out = append(out, solutions(e.Y, true, assignment, isPlatform, active)...)
 		} else {
 			for _, left := range solutions(e.X, false, assignment, isPlatform, active) {
-				for _, right := range solutions(e.Y, false, left, isPlatform, active) {
-					out = append(out, right)
-					if len(out) >= maxSolutions {
-						return out
-					}
-				}
+				out = append(out, solutions(e.Y, false, left, isPlatform, active)...)
 			}
-		}
-		if len(out) > maxSolutions {
-			out = out[:maxSolutions]
 		}
 		return out
 	}
@@ -827,9 +918,125 @@ func activeTag(tag string, ctxt build.Context) bool {
 		slices.Contains(ctxt.BuildTags, tag)
 }
 
-// scanCgoFloats inspects cgo files without importing "C": go/types cannot
-// process cgo, but explicit float types and simple inferred literals are still
-// visible in the AST.
+// stripCgo rewrites a cgo source so go/types can check it: the import "C" is
+// removed, C.xxx calls and composite literals become 0, C.xxx types become
+// int64 and other C.xxx values become 0. Replacements never add or remove
+// lines, so reported positions match the original file. Types inferred from
+// ordinary Go expressions (math.Sqrt(2)) and declarations referenced from
+// other files keep their effective types.
+func stripCgo(src []byte) ([]byte, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "cgo.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, err
+	}
+	type edit struct {
+		start, end int
+		repl       string
+	}
+	var edits []edit
+	offset := func(pos token.Pos) int { return fset.Position(pos).Offset }
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.IMPORT {
+			continue
+		}
+		for _, specNode := range gen.Specs {
+			spec, ok := specNode.(*ast.ImportSpec)
+			if !ok || spec.Path.Value != `"C"` {
+				continue
+			}
+			if len(gen.Specs) == 1 {
+				edits = append(edits, edit{offset(gen.Pos()), offset(gen.End()), ""})
+			} else {
+				edits = append(edits, edit{offset(spec.Pos()), offset(spec.End()), ""})
+			}
+		}
+	}
+	isCSelector := func(expr ast.Expr) bool {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == "C"
+	}
+	var stack []ast.Node
+	ast.Inspect(file, func(node ast.Node) bool {
+		if node == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		switch n := node.(type) {
+		case *ast.CallExpr:
+			if isCSelector(n.Fun) {
+				edits = append(edits, edit{offset(n.Pos()), offset(n.End()), "0"})
+			}
+		case *ast.CompositeLit:
+			if isCSelector(n.Type) {
+				edits = append(edits, edit{offset(n.Pos()), offset(n.End()), "0"})
+			}
+		case *ast.SelectorExpr:
+			if isCSelector(n) {
+				repl := "0"
+				if isTypeContext(stack) {
+					repl = "int64"
+				}
+				edits = append(edits, edit{offset(n.Pos()), offset(n.End()), repl})
+			}
+		}
+		stack = append(stack, node)
+		return true
+	})
+
+	slices.SortFunc(edits, func(a, b edit) int {
+		if a.start != b.start {
+			return cmp.Compare(a.start, b.start)
+		}
+		return cmp.Compare(b.end, a.end)
+	})
+	out := src
+	last := -1
+	kept := edits[:0]
+	for _, e := range edits {
+		if e.start < last {
+			continue
+		}
+		kept = append(kept, e)
+		last = e.end
+	}
+	for i := len(kept) - 1; i >= 0; i-- {
+		e := kept[i]
+		next := make([]byte, 0, len(out)-(e.end-e.start)+len(e.repl))
+		next = append(next, out[:e.start]...)
+		next = append(next, e.repl...)
+		next = append(next, out[e.end:]...)
+		out = next
+	}
+	return out, nil
+}
+
+// isTypeContext reports whether the innermost non-parenthesized ancestor is a
+// type position, where C.xxx should become a type rather than a value.
+func isTypeContext(stack []ast.Node) bool {
+	for i := len(stack) - 1; i >= 0; i-- {
+		switch stack[i].(type) {
+		case *ast.ParenExpr:
+			continue
+		case *ast.Field, *ast.ArrayType, *ast.StarExpr, *ast.MapType, *ast.ChanType,
+			*ast.Ellipsis, *ast.TypeSpec, *ast.ValueSpec, *ast.TypeAssertExpr,
+			*ast.IndexExpr, *ast.IndexListExpr:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// scanCgoFloats is the fallback for cgo files whose rewriting does not
+// type-check: go/types cannot process cgo, but explicit float types and
+// simple inferred literals are still visible in the AST.
 func scanCgoFloats(seen map[floatViolation]bool, found *[]floatViolation, fset *token.FileSet, source buildSource) {
 	file, err := parser.ParseFile(fset, source.path, source.src, parser.SkipObjectResolution)
 	if err != nil {
@@ -889,17 +1096,33 @@ func parseBuildExpr(src []byte) constraint.Expr {
 }
 
 // goflagsTags returns the tags selected by GOFLAGS, so file matching and
-// export data use the same configuration as the surrounding go command.
+// export data use the same configuration as the surrounding go command. Go
+// accepts -tags=x, --tags=x and -tags x, and the last occurrence wins.
 func goflagsTags() []string {
 	var tags []string
-	for _, field := range strings.Fields(os.Getenv("GOFLAGS")) {
-		if strings.HasPrefix(field, "-tags=") {
-			tags = nil
-			for _, tag := range strings.Split(strings.TrimPrefix(field, "-tags="), ",") {
-				if tag != "" {
-					tags = append(tags, tag)
-				}
+	fields := strings.Fields(os.Getenv("GOFLAGS"))
+	for i := 0; i < len(fields); i++ {
+		field := fields[i]
+		var value string
+		switch {
+		case strings.HasPrefix(field, "-tags="):
+			value = strings.TrimPrefix(field, "-tags=")
+		case strings.HasPrefix(field, "--tags="):
+			value = strings.TrimPrefix(field, "--tags=")
+		case field == "-tags" || field == "--tags":
+			if i+1 >= len(fields) {
+				continue
 			}
+			i++
+			value = fields[i]
+		default:
+			continue
+		}
+		tags = nil
+		for _, tag := range strings.FieldsFunc(value, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t'
+		}) {
+			tags = append(tags, tag)
 		}
 	}
 	return tags
