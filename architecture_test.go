@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/build/constraint"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -198,16 +199,64 @@ func TestFloatGuardRespectsBuildConstraints(t *testing.T) {
 	}
 }
 
+func TestFloatGuardChecksBuildTagVariants(t *testing.T) {
+	// Both files declare the same name under complementary custom tags. The
+	// guard must type-check both variants instead of silently choosing one.
+	fsys := fstest.MapFS{
+		"internal/tagged/tagged.go":  {Data: []byte("package tagged\n")},
+		"internal/tagged/custom.go":  {Data: []byte("//go:build custom\n\npackage tagged\n\nvar rate float64\n")},
+		"internal/tagged/default.go": {Data: []byte("//go:build !custom\n\npackage tagged\n\nvar rate int64\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("tag variants were mixed: %v", err)
+	}
+	want := []string{"internal/tagged/custom.go:5: float64"}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
+	}
+}
+
+func TestFloatGuardDetectsInterfaceMethods(t *testing.T) {
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {
+			Data: []byte("package probe\n\ntype rateSource interface {\n\tRate() float64\n}\n\nvar source rateSource\n"),
+		},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"internal/probe/probe.go:3: float64",
+		"internal/probe/probe.go:4: float64",
+		"internal/probe/probe.go:7: float64",
+	}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
+	}
+}
+
+// buildSource is one production Go file and the tags named by its build
+// constraints. The source is kept so every build variant can parse it.
+type buildSource struct {
+	path string
+	src  []byte
+	tags []string
+}
+
 // floatViolations parses and type-checks every production package under root.
 // go/types is required because Go infers float64 for expressions such as
 // `var saldo = 0.1` or `math.Sqrt(2)`, which contain no float identifier.
+// Complementary build-tag variants are checked separately so platform and
+// custom-tag files are never mixed in one type-check pass.
 func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	ctxt := build.Default
 	ctxt.OpenFile = func(name string) (io.ReadCloser, error) {
 		return fsys.Open(filepath.ToSlash(name))
 	}
 
-	groups := map[string][]string{}
+	groups := map[string][]buildSource{}
 	err := fs.WalkDir(fsys, root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -215,15 +264,12 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
-		dir := pathpkg.Dir(path)
-		match, err := ctxt.MatchFile(dir, pathpkg.Base(path))
+		src, err := fs.ReadFile(fsys, path)
 		if err != nil {
 			return err
 		}
-		if !match {
-			return nil
-		}
-		groups[dir] = append(groups[dir], path)
+		dir := pathpkg.Dir(path)
+		groups[dir] = append(groups[dir], buildSource{path: path, src: src, tags: buildTags(src)})
 		return nil
 	})
 	if err != nil {
@@ -239,8 +285,8 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		return nil, err
 	}
 	checker := &floatTypeChecker{
-		cache:  map[types.Type][]string{},
-		active: map[types.Type]bool{},
+		cache:  map[floatCacheKey][]string{},
+		active: map[floatCacheKey]bool{},
 	}
 
 	var found []floatViolation
@@ -251,39 +297,53 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	}
 	slices.Sort(dirs)
 	for _, dir := range dirs {
-		paths := groups[dir]
-		slices.Sort(paths)
-		files := make([]*ast.File, 0, len(paths))
-		for _, path := range paths {
-			src, err := fs.ReadFile(fsys, path)
-			if err != nil {
-				return nil, err
+		sources := groups[dir]
+		slices.SortFunc(sources, func(a, b buildSource) int {
+			return strings.Compare(a.path, b.path)
+		})
+		variants, err := buildVariants(ctxt, dir, sources)
+		if err != nil {
+			return nil, err
+		}
+		for _, variant := range variants {
+			var files []*ast.File
+			for _, source := range sources {
+				match, err := variant.MatchFile(dir, pathpkg.Base(source.path))
+				if err != nil {
+					return nil, err
+				}
+				if !match {
+					continue
+				}
+				file, err := parser.ParseFile(fset, source.path, source.src, parser.SkipObjectResolution)
+				if err != nil {
+					return nil, err
+				}
+				files = append(files, file)
 			}
-			file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
-			if err != nil {
-				return nil, err
-			}
-			files = append(files, file)
-		}
-		info := &types.Info{
-			Types: make(map[ast.Expr]types.TypeAndValue),
-			Defs:  make(map[*ast.Ident]types.Object),
-		}
-		conf := types.Config{Importer: imp}
-		if _, err := conf.Check(module+"/"+dir, fset, files, info); err != nil {
-			return nil, fmt.Errorf("type-check %s: %w", dir, err)
-		}
-		for expr, tv := range info.Types {
-			for _, name := range checker.names(tv.Type) {
-				addFloatViolation(seen, &found, fset, expr.Pos(), name)
-			}
-		}
-		for _, obj := range info.Defs {
-			if obj == nil {
+			if len(files) == 0 {
 				continue
 			}
-			for _, name := range checker.names(obj.Type()) {
-				addFloatViolation(seen, &found, fset, obj.Pos(), name)
+			info := &types.Info{
+				Types: make(map[ast.Expr]types.TypeAndValue),
+				Defs:  make(map[*ast.Ident]types.Object),
+			}
+			conf := types.Config{Importer: imp}
+			if _, err := conf.Check(module+"/"+dir, fset, files, info); err != nil {
+				return nil, fmt.Errorf("type-check %s: %w", dir, err)
+			}
+			for expr, tv := range info.Types {
+				for _, name := range checker.names(tv.Type) {
+					addFloatViolation(seen, &found, fset, expr.Pos(), name)
+				}
+			}
+			for _, obj := range info.Defs {
+				if obj == nil {
+					continue
+				}
+				for _, name := range checker.names(obj.Type()) {
+					addFloatViolation(seen, &found, fset, obj.Pos(), name)
+				}
 			}
 		}
 	}
@@ -301,6 +361,101 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		violations[i] = v.String()
 	}
 	return violations, nil
+}
+
+// buildVariants returns the current build context plus one context per custom
+// tag assignment needed to include files the current context excludes. Files
+// excluded only by GOOS/GOARCH suffix are left to the platform currently
+// running the test; CI covers the production platform.
+func buildVariants(ctxt build.Context, dir string, sources []buildSource) ([]build.Context, error) {
+	variants := []build.Context{ctxt}
+	seen := map[string]bool{contextKey(ctxt): true}
+	for _, source := range sources {
+		match, err := ctxt.MatchFile(dir, pathpkg.Base(source.path))
+		if err != nil {
+			return nil, err
+		}
+		if match || len(source.tags) == 0 || len(source.tags) > 8 {
+			continue
+		}
+		mentioned := map[string]bool{}
+		for _, tag := range source.tags {
+			mentioned[tag] = true
+		}
+		for mask := 0; mask < 1<<len(source.tags); mask++ {
+			tags := make([]string, 0, len(ctxt.BuildTags)+len(source.tags))
+			for _, tag := range ctxt.BuildTags {
+				if !mentioned[tag] {
+					tags = append(tags, tag)
+				}
+			}
+			for i, tag := range source.tags {
+				if mask&(1<<i) != 0 {
+					tags = append(tags, tag)
+				}
+			}
+			candidate := ctxt
+			candidate.BuildTags = tags
+			match, err := candidate.MatchFile(dir, pathpkg.Base(source.path))
+			if err != nil {
+				return nil, err
+			}
+			if !match {
+				continue
+			}
+			key := contextKey(candidate)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			variants = append(variants, candidate)
+		}
+	}
+	return variants, nil
+}
+
+func contextKey(ctxt build.Context) string {
+	return ctxt.GOOS + "/" + ctxt.GOARCH + "/" + strings.Join(ctxt.BuildTags, ",")
+}
+
+// buildTags returns the tag names used by the file's //go:build or // +build
+// lines. All tags are included, whether negated or not, so the caller can try
+// both assignments.
+func buildTags(src []byte) []string {
+	for _, line := range strings.Split(string(src), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "package ") {
+			break
+		}
+		expr, err := constraint.Parse(line)
+		if err != nil || expr == nil {
+			continue
+		}
+		set := map[string]bool{}
+		collectBuildTags(expr, set)
+		tags := make([]string, 0, len(set))
+		for tag := range set {
+			tags = append(tags, tag)
+		}
+		slices.Sort(tags)
+		return tags
+	}
+	return nil
+}
+
+func collectBuildTags(expr constraint.Expr, tags map[string]bool) {
+	switch expr := expr.(type) {
+	case *constraint.TagExpr:
+		tags[expr.Tag] = true
+	case *constraint.NotExpr:
+		collectBuildTags(expr.X, tags)
+	case *constraint.AndExpr:
+		collectBuildTags(expr.X, tags)
+		collectBuildTags(expr.Y, tags)
+	case *constraint.OrExpr:
+		collectBuildTags(expr.X, tags)
+		collectBuildTags(expr.Y, tags)
+	}
 }
 
 // moduleImporter builds a gc importer from the export data produced by the go
@@ -340,31 +495,43 @@ func moduleImporter(fset *token.FileSet) (types.Importer, error) {
 // floatTypeChecker finds float32/float64 anywhere inside a type: basic types,
 // named types (including imported ones such as sort.Float64Slice or
 // sql.NullFloat64), tuples, slices, arrays, maps, pointers, channels, structs
-// and function signatures. The cache keeps repeated type walks cheap, and
-// active breaks recursive types.
+// and function signatures. Imported structs and interfaces only expose their
+// exported fields and methods, so unrelated implementation details of a
+// dependency are not treated as our own float usage. The cache keeps repeated
+// walks cheap, and active breaks recursive types.
+type floatCacheKey struct {
+	typ     types.Type
+	foreign bool
+}
+
 type floatTypeChecker struct {
-	cache  map[types.Type][]string
-	active map[types.Type]bool
+	cache  map[floatCacheKey][]string
+	active map[floatCacheKey]bool
 }
 
 func (c *floatTypeChecker) names(t types.Type) []string {
+	return c.namesMode(t, false)
+}
+
+func (c *floatTypeChecker) namesMode(t types.Type, foreign bool) []string {
 	if t == nil {
 		return nil
 	}
-	if names, ok := c.cache[t]; ok {
+	key := floatCacheKey{typ: t, foreign: foreign}
+	if names, ok := c.cache[key]; ok {
 		return names
 	}
-	if c.active[t] {
+	if c.active[key] {
 		return nil
 	}
-	c.active[t] = true
-	names := c.compute(t)
-	delete(c.active, t)
-	c.cache[t] = names
+	c.active[key] = true
+	names := c.compute(t, foreign)
+	delete(c.active, key)
+	c.cache[key] = names
 	return names
 }
 
-func (c *floatTypeChecker) compute(t types.Type) []string {
+func (c *floatTypeChecker) compute(t types.Type, foreign bool) []string {
 	switch t := t.(type) {
 	case *types.Basic:
 		switch t.Kind() {
@@ -374,37 +541,59 @@ func (c *floatTypeChecker) compute(t types.Type) []string {
 			return []string{"float64"}
 		}
 	case *types.Alias:
-		return c.names(types.Unalias(t))
+		return c.namesMode(types.Unalias(t), foreign)
 	case *types.Named:
-		return c.names(t.Underlying())
+		if obj := t.Obj(); obj != nil && obj.Pkg() != nil && !isLocalPackage(obj.Pkg().Path()) {
+			foreign = true
+		}
+		return c.namesMode(t.Underlying(), foreign)
+	case *types.Interface:
+		iface := t.Complete()
+		var names []string
+		for i := 0; i < iface.NumMethods(); i++ {
+			method := iface.Method(i)
+			if foreign && !method.Exported() {
+				continue
+			}
+			names = append(names, c.namesMode(method.Type(), foreign)...)
+		}
+		return names
 	case *types.Tuple:
 		var names []string
 		for i := 0; i < t.Len(); i++ {
-			names = append(names, c.names(t.At(i).Type())...)
+			names = append(names, c.namesMode(t.At(i).Type(), foreign)...)
 		}
 		return names
 	case *types.Slice:
-		return c.names(t.Elem())
+		return c.namesMode(t.Elem(), foreign)
 	case *types.Array:
-		return c.names(t.Elem())
+		return c.namesMode(t.Elem(), foreign)
 	case *types.Pointer:
-		return c.names(t.Elem())
+		return c.namesMode(t.Elem(), foreign)
 	case *types.Chan:
-		return c.names(t.Elem())
+		return c.namesMode(t.Elem(), foreign)
 	case *types.Map:
-		names := append([]string(nil), c.names(t.Key())...)
-		return append(names, c.names(t.Elem())...)
+		names := append([]string(nil), c.namesMode(t.Key(), foreign)...)
+		return append(names, c.namesMode(t.Elem(), foreign)...)
 	case *types.Struct:
 		var names []string
 		for i := 0; i < t.NumFields(); i++ {
-			names = append(names, c.names(t.Field(i).Type())...)
+			field := t.Field(i)
+			if foreign && !field.Exported() {
+				continue
+			}
+			names = append(names, c.namesMode(field.Type(), foreign)...)
 		}
 		return names
 	case *types.Signature:
-		names := append([]string(nil), c.names(t.Params())...)
-		return append(names, c.names(t.Results())...)
+		names := append([]string(nil), c.namesMode(t.Params(), foreign)...)
+		return append(names, c.namesMode(t.Results(), foreign)...)
 	}
 	return nil
+}
+
+func isLocalPackage(path string) bool {
+	return path == module || strings.HasPrefix(path, module+"/")
 }
 
 type floatViolation struct {
