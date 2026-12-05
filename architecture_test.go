@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	pathpkg "path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -142,10 +144,11 @@ func TestFloatGuardDetectsViolations(t *testing.T) {
 		"internal/money/money_test.go": {
 			Data: []byte("package money\n\nvar ignored float64\n"),
 		},
-		// Inferred types and tuple results count: none of these lines writes a
-		// float type, and ParseFloat returns (float64, error).
+		// Inferred types, tuple results and imported named types count: none of
+		// these lines writes a float type, and ParseFloat returns
+		// (float64, error).
 		"internal/httpapi/middleware.go": {
-			Data: []byte("package httpapi\n\nimport (\n\t\"fmt\"\n\t\"math\"\n\t\"strconv\"\n)\n\nvar duration = float64(1)\nvar saldo = 0.1\nvar tasa = math.Sqrt(2)\nvar explicito float64\nvar tuple = fmt.Sprint(strconv.ParseFloat(\"1\", 64))\n"),
+			Data: []byte("package httpapi\n\nimport (\n\t\"fmt\"\n\t\"math\"\n\t\"sort\"\n\t\"strconv\"\n)\n\nvar duration = float64(1)\nvar saldo = 0.1\nvar tasa = math.Sqrt(2)\nvar explicito float64\nvar tuple = fmt.Sprint(strconv.ParseFloat(\"1\", 64))\nvar ordered sort.Float64Slice\n"),
 		},
 	}
 
@@ -154,13 +157,41 @@ func TestFloatGuardDetectsViolations(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"internal/httpapi/middleware.go:9: float64",
 		"internal/httpapi/middleware.go:10: float64",
 		"internal/httpapi/middleware.go:11: float64",
 		"internal/httpapi/middleware.go:12: float64",
 		"internal/httpapi/middleware.go:13: float64",
+		"internal/httpapi/middleware.go:14: float64",
+		"internal/httpapi/middleware.go:15: float64",
+		"internal/money/money.go:3: float32",
+		"internal/money/money.go:3: float64",
 		"internal/money/money.go:4: float64",
 		"internal/money/money.go:5: float32",
+	}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
+	}
+}
+
+func TestFloatGuardRespectsBuildConstraints(t *testing.T) {
+	// Both platform files declare the same name. Type-checking them together
+	// would fail, but the guard must analyze only the files selected for the
+	// current GOOS.
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go":        {Data: []byte("package probe\n")},
+		"internal/probe/probe_darwin.go": {Data: []byte("package probe\n\nvar platform float64\n")},
+		"internal/probe/probe_linux.go":  {Data: []byte("package probe\n\nvar platform float32\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("platform files were mixed: %v", err)
+	}
+	var want []string
+	switch build.Default.GOOS {
+	case "darwin":
+		want = []string{"internal/probe/probe_darwin.go:3: float64"}
+	case "linux":
+		want = []string{"internal/probe/probe_linux.go:3: float32"}
 	}
 	if !slices.Equal(found, want) {
 		t.Fatalf("float violations = %q, want %q", found, want)
@@ -171,6 +202,11 @@ func TestFloatGuardDetectsViolations(t *testing.T) {
 // go/types is required because Go infers float64 for expressions such as
 // `var saldo = 0.1` or `math.Sqrt(2)`, which contain no float identifier.
 func floatViolations(fsys fs.FS, root string) ([]string, error) {
+	ctxt := build.Default
+	ctxt.OpenFile = func(name string) (io.ReadCloser, error) {
+		return fsys.Open(filepath.ToSlash(name))
+	}
+
 	groups := map[string][]string{}
 	err := fs.WalkDir(fsys, root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -180,6 +216,13 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 			return nil
 		}
 		dir := pathpkg.Dir(path)
+		match, err := ctxt.MatchFile(dir, pathpkg.Base(path))
+		if err != nil {
+			return err
+		}
+		if !match {
+			return nil
+		}
 		groups[dir] = append(groups[dir], path)
 		return nil
 	})
@@ -194,6 +237,10 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 	imp, err := moduleImporter(fset)
 	if err != nil {
 		return nil, err
+	}
+	checker := &floatTypeChecker{
+		cache:  map[types.Type][]string{},
+		active: map[types.Type]bool{},
 	}
 
 	var found []floatViolation
@@ -227,7 +274,7 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 			return nil, fmt.Errorf("type-check %s: %w", dir, err)
 		}
 		for expr, tv := range info.Types {
-			for _, name := range floatTypeNames(tv.Type) {
+			for _, name := range checker.names(tv.Type) {
 				addFloatViolation(seen, &found, fset, expr.Pos(), name)
 			}
 		}
@@ -235,7 +282,7 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 			if obj == nil {
 				continue
 			}
-			for _, name := range floatTypeNames(obj.Type()) {
+			for _, name := range checker.names(obj.Type()) {
 				addFloatViolation(seen, &found, fset, obj.Pos(), name)
 			}
 		}
@@ -290,29 +337,72 @@ func moduleImporter(fset *token.FileSet) (types.Importer, error) {
 	}), nil
 }
 
-// floatTypeNames returns float32/float64 for a type and for every component of
-// a multi-value tuple, so `fmt.Sprint(strconv.ParseFloat("1", 64))` cannot hide
-// its float result.
-func floatTypeNames(t types.Type) []string {
+// floatTypeChecker finds float32/float64 anywhere inside a type: basic types,
+// named types (including imported ones such as sort.Float64Slice or
+// sql.NullFloat64), tuples, slices, arrays, maps, pointers, channels, structs
+// and function signatures. The cache keeps repeated type walks cheap, and
+// active breaks recursive types.
+type floatTypeChecker struct {
+	cache  map[types.Type][]string
+	active map[types.Type]bool
+}
+
+func (c *floatTypeChecker) names(t types.Type) []string {
 	if t == nil {
 		return nil
 	}
-	if tuple, ok := t.(*types.Tuple); ok {
-		var names []string
-		for i := 0; i < tuple.Len(); i++ {
-			names = append(names, floatTypeNames(tuple.At(i).Type())...)
-		}
+	if names, ok := c.cache[t]; ok {
 		return names
 	}
-	basic, ok := t.Underlying().(*types.Basic)
-	if !ok {
+	if c.active[t] {
 		return nil
 	}
-	switch basic.Kind() {
-	case types.Float32:
-		return []string{"float32"}
-	case types.Float64, types.UntypedFloat:
-		return []string{"float64"}
+	c.active[t] = true
+	names := c.compute(t)
+	delete(c.active, t)
+	c.cache[t] = names
+	return names
+}
+
+func (c *floatTypeChecker) compute(t types.Type) []string {
+	switch t := t.(type) {
+	case *types.Basic:
+		switch t.Kind() {
+		case types.Float32:
+			return []string{"float32"}
+		case types.Float64, types.UntypedFloat:
+			return []string{"float64"}
+		}
+	case *types.Alias:
+		return c.names(types.Unalias(t))
+	case *types.Named:
+		return c.names(t.Underlying())
+	case *types.Tuple:
+		var names []string
+		for i := 0; i < t.Len(); i++ {
+			names = append(names, c.names(t.At(i).Type())...)
+		}
+		return names
+	case *types.Slice:
+		return c.names(t.Elem())
+	case *types.Array:
+		return c.names(t.Elem())
+	case *types.Pointer:
+		return c.names(t.Elem())
+	case *types.Chan:
+		return c.names(t.Elem())
+	case *types.Map:
+		names := append([]string(nil), c.names(t.Key())...)
+		return append(names, c.names(t.Elem())...)
+	case *types.Struct:
+		var names []string
+		for i := 0; i < t.NumFields(); i++ {
+			names = append(names, c.names(t.Field(i).Type())...)
+		}
+		return names
+	case *types.Signature:
+		names := append([]string(nil), c.names(t.Params())...)
+		return append(names, c.names(t.Results())...)
 	}
 	return nil
 }

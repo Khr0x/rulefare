@@ -213,7 +213,8 @@ func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
 			domain_arrays rate_real_alias[],
 			ratio         REAL,
 			ratios        REAL[],
-			span          rate_span
+			span          rate_span,
+			spans         rate_span_multirange
 		);
 		DO $$
 		DECLARE s text := current_schema();
@@ -239,6 +240,7 @@ func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
 		"floating_point_probe.ratio real",
 		"floating_point_probe.ratios real",
 		"floating_point_probe.span real",
+		"floating_point_probe.spans real",
 	}
 	if got := floating(); !slices.Equal(got, want) {
 		t.Fatalf("anti-float guard found %v, want %v", got, want)

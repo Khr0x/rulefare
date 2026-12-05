@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 var hex32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -108,6 +109,21 @@ func TestObserveLogsOneLinePerRequest(t *testing.T) {
 		if strings.Contains(string(raw), secret) {
 			t.Errorf("logs contain %q: %s", secret, raw)
 		}
+	}
+}
+
+func TestObserveDurationUsesMicroseconds(t *testing.T) {
+	const sleep = 50 * time.Millisecond
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(sleep)
+	})
+	_, lines := do(t, h, httptest.NewRequest("GET", "/", nil))
+	got := logInt(t, accessLog(t, lines), "duration_us")
+	if minimum := int64(sleep / time.Microsecond); got < minimum {
+		t.Fatalf("duration_us = %d, want at least %d microseconds", got, minimum)
+	}
+	if maximum := int64(10 * time.Second / time.Microsecond); got > maximum {
+		t.Fatalf("duration_us = %d, want at most %d microseconds", got, maximum)
 	}
 }
 
