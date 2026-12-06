@@ -298,20 +298,21 @@ func TestFloatGuardCgoConversionsAndCalls(t *testing.T) {
 	// and Rate in the plain file is still seen.
 	fsys := fstest.MapFS{
 		"internal/probe/probe.go": {Data: []byte("package probe\n\nimport \"math\"\n\nvar Rate = math.Sqrt(2)\n")},
-		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* #include <stdlib.h>\n#include <math.h>\ntypedef double rate_t;\nstatic rate_t rate(void) { return 0.5; }\nstatic double direct(void) { return 0.5; }\nstatic int accept(double x) { return (int)x; }\nstatic int rf_sqrt(int x) { return x; }\nstatic int parse_int(const char *s) { return atoi(s); }\nstatic int amount = 1;\n#define isqrt rf_sqrt\n#define exp amount */\nimport \"C\"\n\nvar Double = C.double(2)\nvar CRate = C.rate()\nvar Direct = C.direct()\nvar Sqrt = C.sqrt(2)\nvar Atof = C.atof(C.CString(\"1.5\"))\nvar Accept = C.accept(C.double(2))\nvar ISqrt = C.isqrt(2)\nvar Positive = C.parse_int(C.CString(\"1\")) > 0\nvar ExpVal = C.exp\n\nfunc Release() { C.free(nil); defer C.rate(); go C.free(nil) }\n\nfunc Parse() error {\n\t_, err := C.strtol(C.CString(\"1\"), nil, 10)\n\tif err != nil {\n\t\treturn err\n\t}\n\treturn nil\n}\n")},
+		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* #include <stdlib.h>\n#include <math.h>\ntypedef double rate_t;\nstatic rate_t rate(void) { return 0.5; }\nstatic double direct(void) { return 0.5; }\nstatic int accept(double x) { return (int)x; }\nstatic int rf_sqrt(int x) { return x; }\nstatic int parse_int(const char *s) { return atoi(s); }\nstatic int amount = 1;\n#define isqrt rf_sqrt\n#define exp amount\n#define RATE 1e-3\n#define IDX 1\n#define LEN 3 */\nimport \"C\"\nimport \"unsafe\"\n\nvar Double = C.double(2)\nvar CRate = C.rate()\nvar Direct = C.direct()\nvar Sqrt = C.sqrt(2)\nvar Atof = C.atof(C.CString(\"1.5\"))\nvar Accept = C.accept(C.double(2))\nvar ISqrt = C.isqrt(2)\nvar Positive = C.parse_int(C.CString(\"1\")) > 0\nvar ExpVal = C.exp\nvar MacroRate = C.RATE\nvar Ptr unsafe.Pointer = C.malloc(8)\nvar TableArr = [C.LEN]int{}\nvar _ = TableArr[C.IDX]\n\nfunc Release() { C.free(nil); defer C.rate(); go C.free(nil) }\n\nfunc Parse() error {\n\t_, err := C.strtol(C.CString(\"1\"), nil, 10)\n\tif err != nil {\n\t\treturn err\n\t}\n\treturn nil\n}\n")},
 	}
 	found, err := floatViolations(fsys, "internal")
 	if err != nil {
 		t.Fatalf("cgo file: %v", err)
 	}
 	want := []string{
-		"internal/probe/cgo.go:16: float64",
-		"internal/probe/cgo.go:17: float64",
-		"internal/probe/cgo.go:18: float64",
-		"internal/probe/cgo.go:19: float64",
 		"internal/probe/cgo.go:20: float64",
 		"internal/probe/cgo.go:21: float64",
-		"internal/probe/cgo.go:26: float64",
+		"internal/probe/cgo.go:22: float64",
+		"internal/probe/cgo.go:23: float64",
+		"internal/probe/cgo.go:24: float64",
+		"internal/probe/cgo.go:25: float64",
+		"internal/probe/cgo.go:29: float64",
+		"internal/probe/cgo.go:34: float64",
 		"internal/probe/probe.go:5: float64",
 	}
 	if !slices.Equal(found, want) {
@@ -375,8 +376,27 @@ func TestBuildVariantsIndependentFilesDoNotExplode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(variants) > 21 {
-		t.Fatalf("variants = %d, want at most base, singles, prefixes and the all-on context", len(variants))
+	if len(variants) > 40 {
+		t.Fatalf("variants = %d, want at most base, singles, prefixes, consecutive unions and the all-on context", len(variants))
+	}
+}
+
+func TestFloatGuardCgoGroupedImportPreamble(t *testing.T) {
+	if os.Getenv("CGO_ENABLED") == "0" {
+		t.Skip("cgo disabled")
+	}
+	// The preamble for a grouped import C is the comment of the "C" spec.
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {Data: []byte("package probe\n")},
+		"internal/probe/cgo.go":   {Data: []byte("package probe\n\nimport (\n\t/* typedef double rate_t; */\n\t\"C\"\n)\n\nvar Rate = C.rate_t(2)\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("cgo file: %v", err)
+	}
+	want := []string{"internal/probe/cgo.go:8: float64"}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
 	}
 }
 
@@ -973,6 +993,7 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		return nil, err
 	}
 	importers := map[string]types.Importer{}
+	failedGlobal := map[string]error{}
 	importerFor := func(tags []string, dir string) (types.Importer, error) {
 		tagKey := strings.Join(tags, ",")
 		if imp, ok := importers[tagKey]; ok {
@@ -982,17 +1003,22 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 		if imp, ok := importers[targetKey]; ok {
 			return imp, nil
 		}
-		imp, err := moduleImporter(fset, tags, "./...")
-		if err == nil {
+		var globalErr error
+		if err, failed := failedGlobal[tagKey]; failed {
+			globalErr = err
+		} else if imp, err := moduleImporter(fset, tags, "./..."); err == nil {
 			importers[tagKey] = imp
 			return imp, nil
+		} else {
+			globalErr = err
+			failedGlobal[tagKey] = err
 		}
 		// The whole-module listing failed (perhaps an unrelated package does
 		// not build under these synthetic tags): list only this package and
 		// its dependencies so its types are still checked.
 		imp, terr := moduleImporter(fset, tags, module+"/"+dir)
 		if terr != nil {
-			return nil, err
+			return nil, globalErr
 		}
 		importers[targetKey] = imp
 		return imp, nil
@@ -1031,8 +1057,8 @@ func floatViolations(fsys fs.FS, root string) ([]string, error) {
 						continue // go build excludes cgo files when disabled.
 					}
 					hasCgo = true
-					if stripped, err := stripCgo(source.src, func(name string) ([]byte, error) {
-						if data, err := fs.ReadFile(fsys, pathpkg.Join(pathpkg.Dir(source.path), name)); err == nil {
+					if stripped, err := stripCgo(source.src, pathpkg.Dir(source.path), func(fromDir, name string) ([]byte, error) {
+						if data, err := fs.ReadFile(fsys, pathpkg.Join(fromDir, name)); err == nil {
 							return data, nil
 						}
 						return fs.ReadFile(fsys, name)
@@ -1250,6 +1276,26 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 			add(prefix)
 		}
 	}
+	// Consecutive unions (by assignment key) cover exact subsets such as
+	// d,e,f that prefix accumulation from the start cannot produce.
+	byKey := slices.Clone(solutionList)
+	slices.SortFunc(byKey, func(a, b map[string]bool) int {
+		return strings.Compare(assignmentKey(a), assignmentKey(b))
+	})
+	for i := range byKey {
+		if i+1 < len(byKey) {
+			if merged, ok := mergeAssignments(byKey[i], byKey[i+1], isPlatform); ok {
+				add(merged)
+			}
+		}
+		if i+2 < len(byKey) {
+			if pair, ok := mergeAssignments(byKey[i], byKey[i+1], isPlatform); ok {
+				if merged, ok := mergeAssignments(pair, byKey[i+2], isPlatform); ok {
+					add(merged)
+				}
+			}
+		}
+	}
 	return variants, nil
 }
 
@@ -1368,11 +1414,13 @@ func orderedCustomTags(expr constraint.Expr, isPlatform func(string) bool) []str
 		tag    string
 		count  int
 		appear int
+		pos    bool
+		neg    bool
 	}
 	infos := map[string]*tagInfo{}
 	var order []string
-	var visit func(constraint.Expr)
-	visit = func(e constraint.Expr) {
+	var visit func(constraint.Expr, bool)
+	visit = func(e constraint.Expr, negated bool) {
 		switch e := e.(type) {
 		case *constraint.TagExpr:
 			if isPlatform(e.Tag) {
@@ -1385,22 +1433,34 @@ func orderedCustomTags(expr constraint.Expr, isPlatform func(string) bool) []str
 				order = append(order, e.Tag)
 			}
 			info.count++
+			if negated {
+				info.neg = true
+			} else {
+				info.pos = true
+			}
 		case *constraint.NotExpr:
-			visit(e.X)
+			visit(e.X, !negated)
 		case *constraint.AndExpr:
-			visit(e.X)
-			visit(e.Y)
+			visit(e.X, negated)
+			visit(e.Y, negated)
 		case *constraint.OrExpr:
-			visit(e.X)
-			visit(e.Y)
+			visit(e.X, negated)
+			visit(e.Y, negated)
 		}
 	}
-	visit(expr)
-	// Most frequently mentioned tags first: a tag in a contradiction such
-	// as (z && !z) is assigned before unrelated alternatives, so three-valued
-	// evaluation prunes the branch immediately.
+	visit(expr, false)
+	// Tags mentioned both positively and negatively first (a contradiction
+	// such as (z && !z) then prunes immediately), then most frequently
+	// mentioned, then by appearance.
 	slices.SortFunc(order, func(a, b string) int {
 		ia, ib := infos[a], infos[b]
+		ca, cb := ia.pos && ia.neg, ib.pos && ib.neg
+		if ca != cb {
+			if ca {
+				return -1
+			}
+			return 1
+		}
 		if ia.count != ib.count {
 			return ib.count - ia.count
 		}
@@ -1491,7 +1551,7 @@ func activeTag(tag string, ctxt build.Context) bool {
 // lines, so reported positions match the original file. Types inferred from
 // ordinary Go expressions (math.Sqrt(2)) and declarations referenced from
 // other files keep their effective types.
-func stripCgo(src []byte, readHeader func(string) ([]byte, error)) ([]byte, error) {
+func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string) ([]byte, error)) ([]byte, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "cgo.go", src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
@@ -1505,25 +1565,35 @@ func stripCgo(src []byte, readHeader func(string) ([]byte, error)) ([]byte, erro
 	cFloat := map[string]string{}
 	preamble := stripCComments(cgoPreamble(file, fset, src))
 	// Follow quoted #includes so typedefs and declarations from local
-	// headers count too.
+	// headers count too, resolving nested includes relative to the header
+	// that includes them.
 	includeRe := regexp.MustCompile(`#include\s*"([^"]+)"`)
+	type includeRef struct{ name, dir string }
 	seenHeaders := map[string]bool{}
-	queue := includeRe.FindAllStringSubmatch(preamble, -1)
+	var queue []includeRef
+	for _, m := range includeRe.FindAllStringSubmatch(preamble, -1) {
+		queue = append(queue, includeRef{m[1], sourceDir})
+	}
 	for len(queue) > 0 {
-		name := queue[0][1]
+		ref := queue[0]
 		queue = queue[1:]
-		if seenHeaders[name] {
+		resolved := pathpkg.Join(ref.dir, ref.name)
+		if seenHeaders[resolved] {
 			continue
 		}
-		seenHeaders[name] = true
-		data, err := readHeader(name)
+		seenHeaders[resolved] = true
+		data, err := readHeader(ref.dir, ref.name)
 		if err != nil {
 			continue
 		}
 		text := stripCComments(string(data))
 		preamble += "\n" + text
-		queue = append(queue, includeRe.FindAllStringSubmatch(text, -1)...)
+		headerDir := pathpkg.Join(ref.dir, pathpkg.Dir(ref.name))
+		for _, m := range includeRe.FindAllStringSubmatch(text, -1) {
+			queue = append(queue, includeRef{m[1], headerDir})
+		}
 	}
+	preamble = stripInactiveBranches(preamble)
 	aliases := map[string]string{"double_t": "float64", "float_t": "float32"}
 	resolve := func(word string) string {
 		for i := 0; i < 8; i++ {
@@ -1574,13 +1644,20 @@ func stripCgo(src []byte, readHeader func(string) ([]byte, error)) ([]byte, erro
 	// expanding to a numeric literal take the literal's type.
 	macroRe := regexp.MustCompile(`#define\s+([A-Za-z_]\w*)(?:\([^)]*\))?\s+([A-Za-z_]\w*)`)
 	for _, match := range macroRe.FindAllStringSubmatch(preamble, -1) {
+		if cFloat[match[2]] != "" {
+			cFloat[match[1]] = cFloat[match[2]]
+		}
 		if declared[match[2]] && cFloat[match[2]] == "" {
 			declared[match[1]] = true
 		}
 	}
 	macroLitRe := regexp.MustCompile(`#define\s+([A-Za-z_]\w*)\s+(-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)[fFlL]*\b`)
 	for _, match := range macroLitRe.FindAllStringSubmatch(preamble, -1) {
-		if strings.Contains(match[2], ".") {
+		body := match[2]
+		lower := strings.ToLower(body)
+		isFloat := strings.Contains(body, ".") ||
+			(!strings.HasPrefix(lower, "0x") && strings.Contains(lower, "e"))
+		if isFloat {
 			cFloat[match[1]] = "float64"
 		} else {
 			declared[match[1]] = true
@@ -1621,6 +1698,7 @@ func stripCgo(src []byte, readHeader func(string) ([]byte, error)) ([]byte, erro
 		return sel, true
 	}
 	var stack []ast.Node
+	needUnsafe := false
 	ast.Inspect(file, func(node ast.Node) bool {
 		if node == nil {
 			stack = stack[:len(stack)-1]
@@ -1650,9 +1728,11 @@ func stripCgo(src []byte, readHeader func(string) ([]byte, error)) ([]byte, erro
 					retType = resolve(sel.Sel.Name)
 				case declared[sel.Sel.Name]:
 					// Declared in the preamble with a non-floating type.
-				case sel.Sel.Name == "CString" || sel.Sel.Name == "malloc" ||
-					sel.Sel.Name == "calloc" || sel.Sel.Name == "realloc":
+				case sel.Sel.Name == "CString":
 					retType = "*byte"
+				case sel.Sel.Name == "malloc" || sel.Sel.Name == "calloc" || sel.Sel.Name == "realloc":
+					retType = "unsafe.Pointer"
+					needUnsafe = true
 				case sel.Sel.Name == "GoString" || sel.Sel.Name == "GoStringN":
 					retType = "string"
 				case cLongFuncs[sel.Sel.Name]:
@@ -1672,7 +1752,9 @@ func stripCgo(src []byte, readHeader func(string) ([]byte, error)) ([]byte, erro
 		case *ast.SelectorExpr:
 			if sel, ok := cSelector(n); ok {
 				repl := "0"
-				if isTypeContext(stack, n) {
+				if r := constContextRepl(stack, n); r != "" {
+					repl = r
+				} else if isTypeContext(stack, n) {
 					repl = "int64"
 					switch {
 					case sel.Sel.Name == "double":
@@ -1702,6 +1784,19 @@ func stripCgo(src []byte, readHeader func(string) ([]byte, error)) ([]byte, erro
 		return true
 	})
 
+	if needUnsafe {
+		importsUnsafe := false
+		for _, spec := range file.Imports {
+			if spec.Path.Value == `"unsafe"` {
+				importsUnsafe = true
+			}
+		}
+		if !importsUnsafe {
+			at := offset(file.Name.End())
+			edits = append(edits, edit{at, at, "\nimport \"unsafe\""})
+		}
+	}
+
 	slices.SortFunc(edits, func(a, b edit) int {
 		if a.start != b.start {
 			return cmp.Compare(a.start, b.start)
@@ -1720,46 +1815,61 @@ func stripCgo(src []byte, readHeader func(string) ([]byte, error)) ([]byte, erro
 	}
 	for i := len(kept) - 1; i >= 0; i-- {
 		e := kept[i]
-		next := make([]byte, 0, len(out)-(e.end-e.start)+len(e.repl))
+		repl := e.repl
+		// Preserve line count so reported positions match the original file.
+		if missing := strings.Count(string(out[e.start:e.end]), "\n") - strings.Count(repl, "\n"); missing > 0 {
+			repl += strings.Repeat("\n", missing)
+		}
+		next := make([]byte, 0, len(out)-(e.end-e.start)+len(repl))
 		next = append(next, out[:e.start]...)
-		next = append(next, e.repl...)
+		next = append(next, repl...)
 		next = append(next, out[e.end:]...)
 		out = next
 	}
 	return out, nil
 }
 
-// cgoPreamble returns the comment text attached to import "C" (the last
-// comment group immediately before that declaration, with only whitespace
-// between them). Other comments are not preamble.
+// cgoPreamble returns the comment text attached to import "C": for a
+// grouped import that is the comment of the "C" spec itself, otherwise the
+// last comment group immediately before the declaration (with only
+// whitespace between). Other comments are not preamble.
 func cgoPreamble(file *ast.File, fset *token.FileSet, src []byte) string {
 	offset := func(pos token.Pos) int { return fset.Position(pos).Offset }
-	for _, decl := range file.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.IMPORT {
-			continue
-		}
-		importsC := false
-		for _, specNode := range gen.Specs {
-			if spec, ok := specNode.(*ast.ImportSpec); ok && spec.Path.Value == `"C"` {
-				importsC = true
-			}
-		}
-		if !importsC {
-			continue
-		}
+	lastGroupBefore := func(pos token.Pos) string {
 		var best *ast.CommentGroup
 		for _, group := range file.Comments {
-			if group.End() > gen.Pos() {
+			if group.End() > pos {
 				continue
 			}
-			gap := strings.TrimSpace(string(src[offset(group.End()):offset(gen.Pos())]))
+			gap := strings.TrimSpace(string(src[offset(group.End()):offset(pos)]))
 			if gap == "" {
 				best = group
 			}
 		}
 		if best != nil {
 			return best.Text()
+		}
+		return ""
+	}
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.IMPORT {
+			continue
+		}
+		for _, specNode := range gen.Specs {
+			spec, ok := specNode.(*ast.ImportSpec)
+			if !ok || spec.Path.Value != `"C"` {
+				continue
+			}
+			if spec.Doc != nil {
+				return spec.Doc.Text()
+			}
+			if text := lastGroupBefore(spec.Pos()); text != "" && len(gen.Specs) > 1 {
+				return text
+			}
+		}
+		if text := lastGroupBefore(gen.Pos()); text != "" {
+			return text
 		}
 	}
 	return ""
@@ -1830,7 +1940,7 @@ func dummyFuncText(retType string, count int) string {
 	switch {
 	case retType == "string":
 		zero = `""`
-	case strings.HasPrefix(retType, "*"):
+	case retType == "unsafe.Pointer" || strings.HasPrefix(retType, "*"):
 		zero = "nil"
 	}
 	if count == 1 {
@@ -1886,6 +1996,86 @@ func stripCComments(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// stripInactiveBranches drops lines inside `#if 0 ... #endif` blocks
+// (honouring nesting and `#else` of a zero branch). Unknown conditions keep
+// both branches, matching the previous union of declarations.
+func stripInactiveBranches(text string) string {
+	type frame struct {
+		active  bool
+		wasZero bool
+	}
+	var stack []frame
+	isActive := func() bool {
+		for _, f := range stack {
+			if !f.active {
+				return false
+			}
+		}
+		return true
+	}
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "#if 0"):
+			stack = append(stack, frame{active: false, wasZero: true})
+			continue
+		case strings.HasPrefix(trimmed, "#if"):
+			stack = append(stack, frame{active: isActive()})
+			continue
+		case strings.HasPrefix(trimmed, "#else"):
+			if len(stack) > 0 && stack[len(stack)-1].wasZero {
+				stack[len(stack)-1].active = true
+			}
+			continue
+		case strings.HasPrefix(trimmed, "#endif"):
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		if isActive() {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// constContextRepl returns the replacement for a selector in a constant
+// context (array length, index), or "" outside one. Lengths get 1 so
+// indexing the resulting array at 0 stays valid.
+func constContextRepl(stack []ast.Node, node ast.Node) string {
+	for i := len(stack) - 1; i >= 0; i-- {
+		child := node
+		if i+1 < len(stack) {
+			child = stack[i+1]
+		}
+		switch p := stack[i].(type) {
+		case *ast.ParenExpr:
+			continue
+		case *ast.ArrayType:
+			if p.Len != nil && child == ast.Expr(p.Len) {
+				return "1"
+			}
+			return ""
+		case *ast.IndexExpr:
+			if child == ast.Expr(p.Index) {
+				return "0"
+			}
+			return ""
+		case *ast.SliceExpr:
+			if (p.Low != nil && child == ast.Expr(p.Low)) ||
+				(p.High != nil && child == ast.Expr(p.High)) {
+				return "0"
+			}
+			return ""
+		default:
+			return ""
+		}
+	}
+	return ""
 }
 
 // isTypeContext reports whether the selector sits in a type position,
