@@ -377,8 +377,8 @@ func TestBuildVariantsIndependentFilesDoNotExplode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(variants) > 120 {
-		t.Fatalf("variants = %d, want a polynomial number of contexts for 10 independent tags", len(variants))
+	if len(variants) > 600 {
+		t.Fatalf("variants = %d, want a bounded number of contexts for 10 independent tags", len(variants))
 	}
 }
 
@@ -1410,8 +1410,52 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 			}
 			subset(set)
 		}
+	} else {
+		// Sliding windows of eight consecutive positive tags, all subsets
+		// of each: adding a tag at the end cannot remove coverage of the
+		// earlier windows. A global cap bounds the total contexts.
+		for start := 0; start+8 <= len(posTags) && len(variants) < 512; start++ {
+			window := posTags[start : start+8]
+			for mask := 0; mask < 1<<8 && len(variants) < 512; mask++ {
+				var set []string
+				for i, tag := range window {
+					if mask>>i&1 == 1 {
+						set = append(set, tag)
+					}
+				}
+				subset(set)
+			}
+		}
 	}
-	return variants, nil
+	// Deduplicate contexts by their file selection across the whole module
+	// (every package, dependencies included): contexts selecting the same
+	// files type-check identically and must not each launch a `go list`.
+	// The base context is always kept first.
+	deduped := variants[:1]
+	seenSelections := map[string]bool{selectionSignature(base, sources): true}
+	for _, candidate := range variants[1:] {
+		signature := selectionSignature(candidate, sources)
+		if seenSelections[signature] {
+			continue
+		}
+		seenSelections[signature] = true
+		deduped = append(deduped, candidate)
+	}
+	return deduped, nil
+}
+
+func selectionSignature(ctxt build.Context, sources []buildSource) string {
+	var sb strings.Builder
+	sb.Grow(len(sources))
+	for _, source := range sources {
+		match, err := ctxt.MatchFile(source.dir, pathpkg.Base(source.path))
+		if err == nil && match {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+	}
+	return sb.String()
 }
 
 func assignmentKey(assignment map[string]bool) string {
@@ -1445,6 +1489,63 @@ func walkSolutions(expr constraint.Expr, want bool, assignment map[string]bool, 
 	if reverse {
 		values = []bool{false, true}
 	}
+	// Precompute every subexpression with its distinct custom tags and size
+	// once, for dynamic most-constrained-first tag selection.
+	type subInfo struct {
+		expr constraint.Expr
+		tags []string
+		size int
+	}
+	var subs []subInfo
+	var buildSubs func(e constraint.Expr) int
+	buildSubs = func(e constraint.Expr) int {
+		size := 1
+		switch e := e.(type) {
+		case *constraint.NotExpr:
+			size += buildSubs(e.X)
+		case *constraint.AndExpr:
+			size += buildSubs(e.X) + buildSubs(e.Y)
+		case *constraint.OrExpr:
+			size += buildSubs(e.X) + buildSubs(e.Y)
+		}
+		subs = append(subs, subInfo{expr: e, tags: distinctCustomTags(e, isPlatform), size: size})
+		return size
+	}
+	buildSubs(expr)
+	pickNextTag := func(current map[string]bool) string {
+		bestTag := ""
+		bestUnassigned, bestSize := len(tags)+1, int(^uint(0)>>1)
+		for _, sub := range subs {
+			if evalPartial(sub.expr, current, isPlatform, active) != -1 {
+				continue
+			}
+			unassigned := 0
+			first := ""
+			for _, tag := range sub.tags {
+				if _, ok := current[tag]; !ok {
+					unassigned++
+					if first == "" {
+						first = tag
+					}
+				}
+			}
+			if unassigned == 0 {
+				continue
+			}
+			if unassigned < bestUnassigned || (unassigned == bestUnassigned && sub.size < bestSize) {
+				bestUnassigned, bestSize, bestTag = unassigned, sub.size, first
+			}
+		}
+		if bestTag != "" {
+			return bestTag
+		}
+		for _, candidate := range tags {
+			if _, ok := current[candidate]; !ok {
+				return candidate
+			}
+		}
+		return ""
+	}
 	var rec func(current map[string]bool) bool
 	rec = func(current map[string]bool) bool {
 		switch evalPartial(expr, current, isPlatform, active) {
@@ -1453,13 +1554,7 @@ func walkSolutions(expr constraint.Expr, want bool, assignment map[string]bool, 
 		case 1 - wantValue:
 			return true
 		}
-		tag := ""
-		for _, candidate := range tags {
-			if _, ok := current[candidate]; !ok {
-				tag = candidate
-				break
-			}
-		}
+		tag := pickNextTag(current)
 		if tag == "" {
 			return true
 		}
@@ -1524,6 +1619,31 @@ func evalPartial(expr constraint.Expr, assignment map[string]bool, isPlatform fu
 	return -1
 }
 
+func distinctCustomTags(expr constraint.Expr, isPlatform func(string) bool) []string {
+	var tags []string
+	seen := map[string]bool{}
+	var visit func(constraint.Expr)
+	visit = func(e constraint.Expr) {
+		switch e := e.(type) {
+		case *constraint.TagExpr:
+			if !isPlatform(e.Tag) && !seen[e.Tag] {
+				seen[e.Tag] = true
+				tags = append(tags, e.Tag)
+			}
+		case *constraint.NotExpr:
+			visit(e.X)
+		case *constraint.AndExpr:
+			visit(e.X)
+			visit(e.Y)
+		case *constraint.OrExpr:
+			visit(e.X)
+			visit(e.Y)
+		}
+	}
+	visit(expr)
+	return tags
+}
+
 func orderedCustomTags(expr constraint.Expr, isPlatform func(string) bool, active func(string) bool) []string {
 	type tagInfo struct {
 		tag    string
@@ -1539,14 +1659,52 @@ func orderedCustomTags(expr constraint.Expr, isPlatform func(string) bool, activ
 	// Single bottom-up pass: registers tag info and returns the set of
 	// custom tags in each subtree, so single-tag constant subexpressions
 	// are detected without revisiting subtrees.
-	var collect func(e constraint.Expr, negated bool) map[string]bool
-	collect = func(e constraint.Expr, negated bool) map[string]bool {
-		var set map[string]bool
+	// Single bottom-up pass: registers tag info, returns each subtree's
+	// custom-tag set and its values under that single tag (when the set has
+	// at most one tag), so constant subexpressions are detected in O(1) per
+	// node without re-evaluating subtrees.
+	and3 := func(x, y int) int {
+		if x == 0 || y == 0 {
+			return 0
+		}
+		if x == 1 && y == 1 {
+			return 1
+		}
+		return -1
+	}
+	or3 := func(x, y int) int {
+		if x == 1 || y == 1 {
+			return 1
+		}
+		if x == 0 && y == 0 {
+			return 0
+		}
+		return -1
+	}
+	var collect func(e constraint.Expr, negated bool) (map[string]bool, int, int)
+	var step func(e constraint.Expr, negated bool) (map[string]bool, int, int)
+	collect = func(e constraint.Expr, negated bool) (map[string]bool, int, int) {
+		set, vt, vf := step(e, negated)
+		if len(set) == 1 && vt >= 0 && vt == vf {
+			for tag := range set {
+				if vt == 0 {
+					forcedFalse[tag] = true
+				} else {
+					forcedTrue[tag] = true
+				}
+			}
+		}
+		return set, vt, vf
+	}
+	step = func(e constraint.Expr, negated bool) (map[string]bool, int, int) {
 		switch e := e.(type) {
 		case *constraint.TagExpr:
-			set = map[string]bool{}
 			if isPlatform(e.Tag) {
-				return set
+				value := 0
+				if active(e.Tag) {
+					value = 1
+				}
+				return map[string]bool{}, value, value
 			}
 			info, ok := infos[e.Tag]
 			if !ok {
@@ -1560,38 +1718,35 @@ func orderedCustomTags(expr constraint.Expr, isPlatform func(string) bool, activ
 			} else {
 				info.pos = true
 			}
-			set[e.Tag] = true
+			return map[string]bool{e.Tag: true}, 1, 0
 		case *constraint.NotExpr:
-			set = collect(e.X, !negated)
+			set, vt, vf := collect(e.X, !negated)
+			if vt < 0 {
+				return set, -1, -1
+			}
+			return set, 1 - vt, 1 - vf
 		case *constraint.AndExpr:
-			set = collect(e.X, negated)
-			for tag := range collect(e.Y, negated) {
-				set[tag] = true
+			setX, xt, xf := collect(e.X, negated)
+			setY, yt, yf := collect(e.Y, negated)
+			for tag := range setY {
+				setX[tag] = true
 			}
+			if len(setX) > 1 {
+				return setX, -1, -1
+			}
+			return setX, and3(xt, yt), and3(xf, yf)
 		case *constraint.OrExpr:
-			set = collect(e.X, negated)
-			for tag := range collect(e.Y, negated) {
-				set[tag] = true
+			setX, xt, xf := collect(e.X, negated)
+			setY, yt, yf := collect(e.Y, negated)
+			for tag := range setY {
+				setX[tag] = true
 			}
-		default:
-			set = map[string]bool{}
+			if len(setX) > 1 {
+				return setX, -1, -1
+			}
+			return setX, or3(xt, yt), or3(xf, yf)
 		}
-		if len(set) == 1 {
-			var tag string
-			for t := range set {
-				tag = t
-			}
-			withTrue := evalPartial(e, map[string]bool{tag: true}, isPlatform, active)
-			withFalse := evalPartial(e, map[string]bool{tag: false}, isPlatform, active)
-			if withTrue >= 0 && withTrue == withFalse {
-				if withTrue == 0 {
-					forcedFalse[tag] = true
-				} else {
-					forcedTrue[tag] = true
-				}
-			}
-		}
-		return set
+		return map[string]bool{}, -1, -1
 	}
 	collect(expr, false)
 	// Contradiction tags first, then both-polarity tags, then the rest by
@@ -1718,7 +1873,8 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 	// may mention former signatures and must not change types.
 	cFloat := map[string]string{}
 	constValues := map[string]string{}
-	preamble := stripInactiveBranches(stripCComments(cgoPreamble(file, fset, src)))
+	macroVars := map[string]int{}
+	preamble := stripInactiveBranches(stripCComments(cgoPreamble(file, fset, src)), macroVars)
 	// Follow quoted #includes so typedefs and declarations from local
 	// headers count too, resolving nested includes relative to the header
 	// that includes them.
@@ -1741,14 +1897,14 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 		if err != nil {
 			continue
 		}
-		text := stripInactiveBranches(stripCComments(string(data)))
+		text := stripInactiveBranches(stripCComments(string(data)), macroVars)
 		preamble += "\n" + text
 		headerDir := pathpkg.Join(ref.dir, pathpkg.Dir(ref.name))
 		for _, m := range includeRe.FindAllStringSubmatch(text, -1) {
 			queue = append(queue, includeRef{m[1], headerDir})
 		}
 	}
-	preamble = stripInactiveBranches(preamble)
+	preamble = stripInactiveBranches(preamble, macroVars)
 	aliases := map[string]string{"double_t": "float64", "float_t": "float32"}
 	resolve := func(word string) string {
 		for i := 0; i < 8; i++ {
@@ -1794,43 +1950,84 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 			cFloat[match[2]] = resolved
 		}
 	}
-	// Macro bodies: a body containing a floating literal anywhere is
-	// floating-point; an integer expression keeps its evaluated value; a
-	// single identifier is an alias resolved below.
-	macroBodyRe := regexp.MustCompile(`(?m)^[ \t]*#define\s+([A-Za-z_]\w*)(?:\([^)]*\))?\s+(.*)$`)
+	// Macro definitions are classified in textual order, so a later
+	// redefinition (or #undef) replaces the earlier classification. A body
+	// containing a floating literal anywhere outside a string is
+	// floating-point; an integer expression keeps its evaluated value
+	// (with previously defined integer macros visible); a single
+	// identifier is an alias resolved afterwards, in chains.
+	macroEventRe := regexp.MustCompile(`(?m)^[ \t]*#(define|undef)\s+([A-Za-z_]\w*)(?:\([^)]*\))?\s*(.*)$`)
 	floatLitRe := regexp.MustCompile(`(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?[fFlL]*|\d+[eE][+-]?\d+[fFlL]*`)
 	identOnlyRe := regexp.MustCompile(`^\(?\s*([A-Za-z_]\w*)\s*\)?$`)
-	for _, match := range macroBodyRe.FindAllStringSubmatch(preamble, -1) {
-		name, body := match[1], strings.TrimSpace(match[2])
+	stringLitRe := regexp.MustCompile(`"([^"\\]|\\.)*"|'([^'\\]|\\.)*'`)
+	defs := map[string]string{}
+	var defOrder []string
+	intVars := func() map[string]int {
+		vars := map[string]int{}
+		for name, value := range constValues {
+			if parsed, err := strconv.Atoi(value); err == nil {
+				vars[name] = parsed
+			}
+		}
+		return vars
+	}
+	for _, match := range macroEventRe.FindAllStringSubmatch(preamble, -1) {
+		kind, name, body := match[1], match[2], strings.TrimSpace(match[3])
+		if kind == "undef" {
+			delete(defs, name)
+			delete(cFloat, name)
+			delete(constValues, name)
+			delete(declared, name)
+			continue
+		}
+		if _, seen := defs[name]; !seen {
+			defOrder = append(defOrder, name)
+		}
+		defs[name] = body
 		unwrapped := body
 		for strings.HasPrefix(unwrapped, "(") && strings.HasSuffix(unwrapped, ")") {
 			unwrapped = strings.TrimSpace(unwrapped[1 : len(unwrapped)-1])
 		}
-		if floatLitRe.MatchString(unwrapped) && !strings.HasPrefix(strings.ToLower(unwrapped), "0x") {
+		noStrings := stringLitRe.ReplaceAllString(unwrapped, "0")
+		if floatLitRe.MatchString(noStrings) && !strings.HasPrefix(strings.ToLower(unwrapped), "0x") {
 			cFloat[name] = "float64"
+			delete(constValues, name)
 			continue
 		}
 		if identOnlyRe.MatchString(unwrapped) {
 			continue
 		}
-		if value, known := evalHashIf(unwrapped, nil); known {
+		if value, known := evalHashIf(noStrings, intVars()); known {
 			declared[name] = true
 			constValues[name] = strconv.Itoa(value)
+			delete(cFloat, name)
 		}
 	}
-	// Object-like macros (#define sqrt rf_sqrt) take the target's type, in
-	// chains. Literal macros above registered their targets first.
-	macroRe := regexp.MustCompile(`#define\s+([A-Za-z_]\w*)(?:\([^)]*\))?\s+\(?([A-Za-z_]\w*)\)?`)
+	// Aliases take the final target's classification, in chains.
 	for range 2 {
-		for _, match := range macroRe.FindAllStringSubmatch(preamble, -1) {
-			if cFloat[match[2]] != "" {
-				cFloat[match[1]] = cFloat[match[2]]
+		for _, name := range defOrder {
+			body, ok := defs[name]
+			if !ok {
+				continue
 			}
-			if declared[match[2]] && cFloat[match[2]] == "" {
-				declared[match[1]] = true
+			unwrapped := strings.TrimSpace(body)
+			for strings.HasPrefix(unwrapped, "(") && strings.HasSuffix(unwrapped, ")") {
+				unwrapped = strings.TrimSpace(unwrapped[1 : len(unwrapped)-1])
 			}
-			if constValues[match[2]] != "" && cFloat[match[2]] == "" {
-				constValues[match[1]] = constValues[match[2]]
+			match := identOnlyRe.FindStringSubmatch(unwrapped)
+			if match == nil {
+				continue
+			}
+			target := match[1]
+			if cFloat[target] != "" {
+				cFloat[name] = cFloat[target]
+				delete(constValues, name)
+			}
+			if declared[target] && cFloat[target] == "" {
+				declared[name] = true
+			}
+			if constValues[target] != "" && cFloat[target] == "" {
+				constValues[name] = constValues[target]
 			}
 		}
 	}
@@ -2119,7 +2316,7 @@ func dummyFuncText(retType string, count int) string {
 	switch {
 	case retType == "string":
 		zero = `""`
-	case retType == "unsafe.Pointer" || retType == "Pointer" || strings.HasPrefix(retType, "*"):
+	case strings.HasSuffix(retType, "Pointer") || strings.HasPrefix(retType, "*"):
 		zero = "nil"
 	}
 	if count == 1 {
@@ -2181,13 +2378,15 @@ func stripCComments(s string) string {
 // condition evaluates to false (`#if 0`, `#if 0 || 0`, ...), honouring
 // nesting and `#else`. Unknown conditions keep both branches, matching the
 // previous union of declarations.
-func stripInactiveBranches(text string) string {
+func stripInactiveBranches(text string, vars map[string]int) string {
+	if vars == nil {
+		vars = map[string]int{}
+	}
 	type frame struct {
 		active bool
 		taken  bool // a branch condition evaluated true
 	}
 	var stack []frame
-	vars := map[string]int{}
 	isActive := func() bool {
 		for _, f := range stack {
 			if !f.active {
@@ -2317,10 +2516,10 @@ func (p *hashIfParser) parseOr() int {
 }
 
 func (p *hashIfParser) parseAnd() int {
-	value := p.parseCmp()
+	value := p.parseEq()
 	for p.peek() == "&&" {
 		p.pos++
-		right := p.parseCmp()
+		right := p.parseEq()
 		if value != 0 && right != 0 {
 			value = 1
 		} else {
@@ -2330,19 +2529,35 @@ func (p *hashIfParser) parseAnd() int {
 	return value
 }
 
+func (p *hashIfParser) parseEq() int {
+	value := p.parseCmp()
+	for {
+		op := p.peek()
+		if op != "==" && op != "!=" {
+			return value
+		}
+		p.pos++
+		right := p.parseCmp()
+		if (op == "==") == (value == right) {
+			value = 1
+		} else {
+			value = 0
+		}
+	}
+}
+
 func (p *hashIfParser) parseCmp() int {
 	value := p.parseAdd()
 	for {
 		op := p.peek()
 		switch op {
-		case "==", "!=", "<", ">", "<=", ">=":
+		case "<", ">", "<=", ">=":
 		default:
 			return value
 		}
 		p.pos++
 		right := p.parseAdd()
 		matched := map[string]bool{
-			"==": value == right, "!=": value != right,
 			"<": value < right, ">": value > right,
 			"<=": value <= right, ">=": value >= right,
 		}
@@ -2561,6 +2776,8 @@ func isTypeContext(stack []ast.Node, node ast.Node) bool {
 			return child == ast.Expr(p.Elt)
 		case *ast.TypeAssertExpr:
 			return p.Type != nil && child == p.Type
+		case *ast.CallExpr:
+			return child == ast.Expr(p.Fun)
 		case *ast.IndexExpr:
 			return child == ast.Expr(p.X) || child == ast.Expr(p.Index)
 		case *ast.IndexListExpr:
