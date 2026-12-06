@@ -1355,6 +1355,7 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 			}
 		}
 	}
+	subsetStart := len(variants)
 	// Subset families over the positive tags in key order: intervals, bit
 	// patterns with complements, and modular residues. With at most eight
 	// positive tags every subset is generated (the supported matrix for
@@ -1410,30 +1411,31 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 			}
 			subset(set)
 		}
-	} else {
-		// Sliding windows of eight consecutive positive tags, all subsets
-		// of each: adding a tag at the end cannot remove coverage of the
-		// earlier windows. A global cap bounds the total contexts.
-		for start := 0; start+8 <= len(posTags) && len(variants) < 512; start++ {
-			window := posTags[start : start+8]
-			for mask := 0; mask < 1<<8 && len(variants) < 512; mask++ {
-				var set []string
-				for i, tag := range window {
-					if mask>>i&1 == 1 {
-						set = append(set, tag)
-					}
+	}
+	// Sliding windows of nine consecutive positive tags, all subsets of
+	// each, bounded by a global cap on subset contexts (generated in order,
+	// so earlier windows keep their coverage when tags are appended).
+	for start := 0; start+9 <= len(posTags) && len(variants) < 512; start++ {
+		window := posTags[start : start+9]
+		for mask := 0; mask < 1<<9 && len(variants) < 512; mask++ {
+			var set []string
+			for i, tag := range window {
+				if mask>>i&1 == 1 {
+					set = append(set, tag)
 				}
-				subset(set)
 			}
+			subset(set)
 		}
 	}
-	// Deduplicate contexts by their file selection across the whole module
-	// (every package, dependencies included): contexts selecting the same
-	// files type-check identically and must not each launch a `go list`.
-	// The base context is always kept first.
-	deduped := variants[:1]
-	seenSelections := map[string]bool{selectionSignature(base, sources): true}
-	for _, candidate := range variants[1:] {
+	// Deduplicate only the subset-family contexts by file selection across
+	// the module (singletons, greedy completions and prefixes are kept in
+	// full, so dependency types under those tags are never hidden).
+	seenSelections := map[string]bool{}
+	for _, candidate := range variants[:subsetStart] {
+		seenSelections[selectionSignature(candidate, sources)] = true
+	}
+	deduped := variants[:subsetStart]
+	for _, candidate := range variants[subsetStart:] {
 		signature := selectionSignature(candidate, sources)
 		if seenSelections[signature] {
 			continue
@@ -1512,28 +1514,66 @@ func walkSolutions(expr constraint.Expr, want bool, assignment map[string]bool, 
 		return size
 	}
 	buildSubs(expr)
+	evalCache := map[string]int{}
 	pickNextTag := func(current map[string]bool) string {
-		bestTag := ""
-		bestUnassigned, bestSize := len(tags)+1, int(^uint(0)>>1)
-		for _, sub := range subs {
-			if evalPartial(sub.expr, current, isPlatform, active) != -1 {
-				continue
-			}
-			unassigned := 0
-			first := ""
+		evalSub := func(sub subInfo) int {
+			var key strings.Builder
+			fmt.Fprintf(&key, "%p:", sub.expr)
 			for _, tag := range sub.tags {
-				if _, ok := current[tag]; !ok {
-					unassigned++
-					if first == "" {
-						first = tag
-					}
+				switch value, ok := current[tag]; {
+				case !ok:
+					key.WriteByte('-')
+				case value:
+					key.WriteByte('1')
+				default:
+					key.WriteByte('0')
 				}
 			}
-			if unassigned == 0 {
+			if value, ok := evalCache[key.String()]; ok {
+				return value
+			}
+			value := evalPartial(sub.expr, current, isPlatform, active)
+			evalCache[key.String()] = value
+			return value
+		}
+		bestTag := ""
+		bestTier, bestUnassigned, bestSize := 99, len(tags)+1, int(^uint(0)>>1)
+		for _, sub := range subs {
+			if sub.size == 1 {
+				continue // Leaves always win on size; parents decide better.
+			}
+			if evalSub(sub) != -1 {
 				continue
 			}
-			if unassigned < bestUnassigned || (unassigned == bestUnassigned && sub.size < bestSize) {
-				bestUnassigned, bestSize, bestTag = unassigned, sub.size, first
+			var unassigned []string
+			for _, tag := range sub.tags {
+				if _, ok := current[tag]; !ok {
+					unassigned = append(unassigned, tag)
+				}
+			}
+			if len(unassigned) == 0 {
+				continue
+			}
+			tier := 1
+			if len(unassigned) == 1 {
+				tag := unassigned[0]
+				withTrue := cloneAssignment(current)
+				withTrue[tag] = true
+				withFalse := cloneAssignment(current)
+				withFalse[tag] = false
+				vt, vf := evalPartial(sub.expr, withTrue, isPlatform, active),
+					evalPartial(sub.expr, withFalse, isPlatform, active)
+				switch {
+				case vt == 0 && vf == 0:
+					tier = 0 // Constant-false here: prune now.
+				case vt == 1 && vf == 1:
+					tier = 3 // Constant-true here: assign last.
+				}
+			}
+			if tier < bestTier ||
+				(tier == bestTier && len(unassigned) < bestUnassigned) ||
+				(tier == bestTier && len(unassigned) == bestUnassigned && sub.size < bestSize) {
+				bestTier, bestUnassigned, bestSize, bestTag = tier, len(unassigned), sub.size, unassigned[0]
 			}
 		}
 		if bestTag != "" {
@@ -1874,37 +1914,24 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 	cFloat := map[string]string{}
 	constValues := map[string]string{}
 	macroVars := map[string]int{}
-	preamble := stripInactiveBranches(stripCComments(cgoPreamble(file, fset, src)), macroVars)
-	// Follow quoted #includes so typedefs and declarations from local
-	// headers count too, resolving nested includes relative to the header
-	// that includes them.
-	includeRe := regexp.MustCompile(`#include\s*"([^"]+)"`)
-	type includeRef struct{ name, dir string }
+	definedMacros := map[string]bool{}
 	seenHeaders := map[string]bool{}
-	var queue []includeRef
-	for _, m := range includeRe.FindAllStringSubmatch(preamble, -1) {
-		queue = append(queue, includeRef{m[1], sourceDir})
+	var expand func(text, dir string) string
+	expand = func(text, dir string) string {
+		return filterPreprocessor(text, macroVars, definedMacros, func(name string) (string, bool) {
+			resolved := pathpkg.Join(dir, name)
+			if seenHeaders[resolved] {
+				return "", true
+			}
+			seenHeaders[resolved] = true
+			data, err := readHeader(dir, name)
+			if err != nil {
+				return "", false
+			}
+			return expand(stripCComments(string(data)), pathpkg.Join(dir, pathpkg.Dir(name))), true
+		})
 	}
-	for len(queue) > 0 {
-		ref := queue[0]
-		queue = queue[1:]
-		resolved := pathpkg.Join(ref.dir, ref.name)
-		if seenHeaders[resolved] {
-			continue
-		}
-		seenHeaders[resolved] = true
-		data, err := readHeader(ref.dir, ref.name)
-		if err != nil {
-			continue
-		}
-		text := stripInactiveBranches(stripCComments(string(data)), macroVars)
-		preamble += "\n" + text
-		headerDir := pathpkg.Join(ref.dir, pathpkg.Dir(ref.name))
-		for _, m := range includeRe.FindAllStringSubmatch(text, -1) {
-			queue = append(queue, includeRef{m[1], headerDir})
-		}
-	}
-	preamble = stripInactiveBranches(preamble, macroVars)
+	preamble := expand(stripCComments(cgoPreamble(file, fset, src)), sourceDir)
 	aliases := map[string]string{"double_t": "float64", "float_t": "float32"}
 	resolve := func(word string) string {
 		for i := 0; i < 8; i++ {
@@ -1950,27 +1977,18 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 			cFloat[match[2]] = resolved
 		}
 	}
-	// Macro definitions are classified in textual order, so a later
-	// redefinition (or #undef) replaces the earlier classification. A body
+	// Macro definitions are collected in textual order (last definition
+	// wins, #undef removes), then classified to a fixpoint so integer
+	// expressions see constants resolved through alias chains. A body
 	// containing a floating literal anywhere outside a string is
-	// floating-point; an integer expression keeps its evaluated value
-	// (with previously defined integer macros visible); a single
-	// identifier is an alias resolved afterwards, in chains.
+	// floating-point; an integer expression keeps its evaluated value; a
+	// single identifier is an alias.
 	macroEventRe := regexp.MustCompile(`(?m)^[ \t]*#(define|undef)\s+([A-Za-z_]\w*)(?:\([^)]*\))?\s*(.*)$`)
 	floatLitRe := regexp.MustCompile(`(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?[fFlL]*|\d+[eE][+-]?\d+[fFlL]*`)
 	identOnlyRe := regexp.MustCompile(`^\(?\s*([A-Za-z_]\w*)\s*\)?$`)
 	stringLitRe := regexp.MustCompile(`"([^"\\]|\\.)*"|'([^'\\]|\\.)*'`)
 	defs := map[string]string{}
 	var defOrder []string
-	intVars := func() map[string]int {
-		vars := map[string]int{}
-		for name, value := range constValues {
-			if parsed, err := strconv.Atoi(value); err == nil {
-				vars[name] = parsed
-			}
-		}
-		return vars
-	}
 	for _, match := range macroEventRe.FindAllStringSubmatch(preamble, -1) {
 		kind, name, body := match[1], match[2], strings.TrimSpace(match[3])
 		if kind == "undef" {
@@ -1984,37 +2002,50 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 			defOrder = append(defOrder, name)
 		}
 		defs[name] = body
-		unwrapped := body
-		for strings.HasPrefix(unwrapped, "(") && strings.HasSuffix(unwrapped, ")") {
-			unwrapped = strings.TrimSpace(unwrapped[1 : len(unwrapped)-1])
-		}
-		noStrings := stringLitRe.ReplaceAllString(unwrapped, "0")
-		if floatLitRe.MatchString(noStrings) && !strings.HasPrefix(strings.ToLower(unwrapped), "0x") {
-			cFloat[name] = "float64"
-			delete(constValues, name)
-			continue
-		}
-		if identOnlyRe.MatchString(unwrapped) {
-			continue
-		}
-		if value, known := evalHashIf(noStrings, intVars()); known {
-			declared[name] = true
-			constValues[name] = strconv.Itoa(value)
-			delete(cFloat, name)
-		}
 	}
-	// Aliases take the final target's classification, in chains.
-	for range 2 {
+	intVars := func() map[string]int {
+		vars := map[string]int{}
+		for name, value := range constValues {
+			if parsed, err := strconv.Atoi(value); err == nil {
+				vars[name] = parsed
+			}
+		}
+		return vars
+	}
+	unwrapParens := func(s string) string {
+		for strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+		}
+		return s
+	}
+	for range 3 {
 		for _, name := range defOrder {
 			body, ok := defs[name]
 			if !ok {
 				continue
 			}
-			unwrapped := strings.TrimSpace(body)
-			for strings.HasPrefix(unwrapped, "(") && strings.HasSuffix(unwrapped, ")") {
-				unwrapped = strings.TrimSpace(unwrapped[1 : len(unwrapped)-1])
+			unwrapped := unwrapParens(strings.TrimSpace(body))
+			noStrings := stringLitRe.ReplaceAllString(unwrapped, "0")
+			if floatLitRe.MatchString(noStrings) && !strings.HasPrefix(strings.ToLower(unwrapped), "0x") {
+				cFloat[name] = "float64"
+				delete(constValues, name)
+				continue
 			}
-			match := identOnlyRe.FindStringSubmatch(unwrapped)
+			if identOnlyRe.MatchString(unwrapped) {
+				continue
+			}
+			if value, known := evalHashIf(noStrings, intVars()); known {
+				declared[name] = true
+				constValues[name] = strconv.Itoa(value)
+				delete(cFloat, name)
+			}
+		}
+		for _, name := range defOrder {
+			body, ok := defs[name]
+			if !ok {
+				continue
+			}
+			match := identOnlyRe.FindStringSubmatch(unwrapParens(strings.TrimSpace(body)))
 			if match == nil {
 				continue
 			}
@@ -2374,13 +2405,18 @@ func stripCComments(s string) string {
 	return b.String()
 }
 
-// stripInactiveBranches drops lines in preprocessor branches whose
-// condition evaluates to false (`#if 0`, `#if 0 || 0`, ...), honouring
-// nesting and `#else`. Unknown conditions keep both branches, matching the
-// previous union of declarations.
-func stripInactiveBranches(text string, vars map[string]int) string {
+// filterPreprocessor processes preprocessor directives in textual order:
+// it drops lines in branches whose condition evaluates false (honouring
+// nesting, #elif with its condition, and #else of a taken branch), records
+// defined macros and their integer values in vars/defined (shared across
+// includes, in inclusion order), and expands quoted #includes in place
+// through includefn. Unknown #if conditions keep both branches.
+func filterPreprocessor(text string, vars map[string]int, defined map[string]bool, includefn func(name string) (string, bool)) string {
 	if vars == nil {
 		vars = map[string]int{}
+	}
+	if defined == nil {
+		defined = map[string]bool{}
 	}
 	type frame struct {
 		active bool
@@ -2414,15 +2450,40 @@ func stripInactiveBranches(text string, vars map[string]int) string {
 				if i := strings.Index(name, "("); i >= 0 {
 					name = name[:i]
 				}
+				defined[name] = true
 				if hasBody {
 					if value, known := evalHashIf(strings.TrimSpace(body), vars); known {
 						vars[name] = value
 					}
 				}
+				out = append(out, line)
 			}
 		case strings.HasPrefix(trimmed, "#undef "):
 			if isActive() {
-				delete(vars, strings.TrimSpace(strings.TrimPrefix(trimmed, "#undef")))
+				name := strings.TrimSpace(strings.TrimPrefix(trimmed, "#undef"))
+				delete(vars, name)
+				delete(defined, name)
+				out = append(out, line)
+			}
+		case strings.HasPrefix(trimmed, "#ifdef "):
+			name := strings.TrimSpace(strings.TrimPrefix(trimmed, "#ifdef"))
+			cond := defined[name]
+			stack = append(stack, frame{active: isActive() && cond, taken: cond})
+		case strings.HasPrefix(trimmed, "#ifndef "):
+			name := strings.TrimSpace(strings.TrimPrefix(trimmed, "#ifndef"))
+			cond := !defined[name]
+			stack = append(stack, frame{active: isActive() && cond, taken: cond})
+		case strings.HasPrefix(trimmed, "#include"):
+			if isActive() && includefn != nil {
+				if match := includeQuotedRe.FindStringSubmatch(trimmed); match != nil {
+					if content, ok := includefn(match[1]); ok {
+						out = append(out, content)
+					}
+					continue
+				}
+			}
+			if isActive() {
+				out = append(out, line)
 			}
 		case strings.HasPrefix(trimmed, "#elif"):
 			if len(stack) > 0 {
@@ -2442,7 +2503,6 @@ func stripInactiveBranches(text string, vars map[string]int) string {
 					}
 				}
 			}
-			continue
 		case strings.HasPrefix(trimmed, "#if"):
 			cond := strings.TrimSpace(strings.TrimPrefix(trimmed, "#if"))
 			parent := isActive()
@@ -2454,25 +2514,25 @@ func stripInactiveBranches(text string, vars map[string]int) string {
 			default:
 				stack = append(stack, frame{active: parent})
 			}
-			continue
 		case strings.HasPrefix(trimmed, "#else"):
 			if len(stack) > 0 {
 				top := &stack[len(stack)-1]
 				top.active = parentActive() && !top.taken
 			}
-			continue
 		case strings.HasPrefix(trimmed, "#endif"):
 			if len(stack) > 0 {
 				stack = stack[:len(stack)-1]
 			}
-			continue
-		}
-		if isActive() {
-			out = append(out, line)
+		default:
+			if isActive() {
+				out = append(out, line)
+			}
 		}
 	}
 	return strings.Join(out, "\n")
 }
+
+var includeQuotedRe = regexp.MustCompile(`#include\s*"([^"]+)"`)
 
 // evalHashIf evaluates a simple preprocessor condition: integer literals,
 // identifiers resolved through vars (undefined macros are 0), parentheses
@@ -2721,11 +2781,11 @@ func constContextRepl(stack []ast.Node, node ast.Node, name string, consts map[s
 			return ""
 		case *ast.IndexExpr:
 			if child == ast.Expr(p.Index) {
-				if isTypeContext(stack[:i], p) {
-					return ""
-				}
 				if v := consts[name]; v != "" {
 					return v
+				}
+				if isTypeContext(stack[:i], p) {
+					return ""
 				}
 				return "0"
 			}
@@ -2779,7 +2839,13 @@ func isTypeContext(stack []ast.Node, node ast.Node) bool {
 		case *ast.CallExpr:
 			return child == ast.Expr(p.Fun)
 		case *ast.IndexExpr:
-			return child == ast.Expr(p.X) || child == ast.Expr(p.Index)
+			if child == ast.Expr(p.X) {
+				return true
+			}
+			if child == ast.Expr(p.Index) {
+				return isTypeContext(stack[:i], p)
+			}
+			return false
 		case *ast.IndexListExpr:
 			if child == ast.Expr(p.X) {
 				return true
