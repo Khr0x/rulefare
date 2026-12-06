@@ -27,6 +27,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 const module = "github.com/Khr0x/rulefare"
@@ -398,6 +399,79 @@ func TestFloatGuardCgoConstantsAndTypeArguments(t *testing.T) {
 	}
 	if len(found) != 0 {
 		t.Fatalf("float violations = %q, want none", found)
+	}
+}
+
+func TestBuildVariantsNineTagsSubset(t *testing.T) {
+	var sources []buildSource
+	files := fstest.MapFS{}
+	for _, tag := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"} {
+		path := "internal/probe/" + tag + ".go"
+		src := "//go:build " + tag + "\n\npackage probe\n"
+		sources = append(sources, buildSource{path: path, dir: "internal/probe", expr: parseBuildExpr([]byte(src))})
+		files[path] = &fstest.MapFile{Data: []byte(src)}
+	}
+	ctxt := build.Default
+	ctxt.OpenFile = func(name string) (io.ReadCloser, error) {
+		return files.Open(filepath.ToSlash(name))
+	}
+	variants, err := buildVariants(ctxt, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, variant := range variants {
+		if slices.Contains(variant.BuildTags, "a") && slices.Contains(variant.BuildTags, "c") &&
+			slices.Contains(variant.BuildTags, "i") && len(variant.BuildTags) == 3 {
+			return
+		}
+	}
+	t.Fatalf("no a,c,i context among %d variants", len(variants))
+}
+
+func TestFloatGuardTautologyContradictionIsFast(t *testing.T) {
+	var expr strings.Builder
+	for i := 0; i < 12; i++ {
+		if i > 0 {
+			expr.WriteString(" && ")
+		}
+		tag := string(rune('a' + i))
+		expr.WriteString("(" + tag + " || !" + tag + ") && (" + tag + " || !" + tag + ")")
+	}
+	src := "//go:build " + expr.String() + " && (z && !z)\n\npackage probe\n\nvar Rate float64\n"
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {Data: []byte(src)},
+		"internal/probe/ok.go":    {Data: []byte("package probe\n")},
+	}
+	start := time.Now()
+	found, err := floatViolations(fsys, "internal")
+	t.Logf("elapsed %v found=%v err=%v", time.Since(start), found, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("found %v, want none (unsatisfiable)", found)
+	}
+}
+
+func TestFloatGuardCgoHeaderMacroState(t *testing.T) {
+	if os.Getenv("CGO_ENABLED") == "0" {
+		t.Skip("cgo disabled")
+	}
+	fsys := fstest.MapFS{
+		"internal/probe/rate.h":   {Data: []byte("#define USE_RATE 1\n")},
+		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* #include \"rate.h\"\n#if USE_RATE\nstatic double rate(void) { return 0.5; }\n#else\nstatic int rate(void) { return 0; }\n#endif\n#define N 2\n#define LEN (N + 1)\n#define VERSION \"v1.2\"\n#define RATE 0.5\n#undef RATE\n#define RATE 1\n#if 2 == 2 < 3\nstatic double eqfunc(void) { return 0.5; }\n#else\nstatic int eqfunc(void) { return 0; }\n#endif */\nimport \"C\"\nimport u \"unsafe\"\n\ntype Marker[T any] struct{}\nfunc Zero[T any]() T { var zero T; return zero }\nvar handlers = []func(){}\nvar _ = Marker[C.int]{}\nvar _ = Zero[C.int]()\nfunc Call() { handlers[C.IDX]() }\nvar sized [C.LEN]int = [3]int{}\nvar _ = sized[2]\nvar Version = C.VERSION\nvar Rate = C.rate()\nvar Eq = C.eqfunc()\nvar Ptr u.Pointer = C.malloc(8)\n")},
+		"internal/probe/probe.go": {Data: []byte("package probe\n")},
+	}
+	// C.IDX and C.LEN need defines; add them via rate.h instead.
+	fsys["internal/probe/rate.h"] = &fstest.MapFile{Data: []byte("#define USE_RATE 1\n#define IDX 0\n")}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	t.Logf("found=%v", found)
+	// Rate (double via header macro) must flag; Version/Eq/Ptr must not error.
+	if !slices.Contains(found, "internal/probe/cgo.go:32: float64") {
+		t.Fatalf("expected Rate flagged at line 32, got %v", found)
 	}
 }
 
@@ -2838,6 +2912,8 @@ func isTypeContext(stack []ast.Node, node ast.Node) bool {
 			return p.Type != nil && child == p.Type
 		case *ast.CallExpr:
 			return child == ast.Expr(p.Fun)
+		case *ast.CompositeLit:
+			return p.Type != nil && child == p.Type
 		case *ast.IndexExpr:
 			if child == ast.Expr(p.X) {
 				return true
