@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -376,8 +377,27 @@ func TestBuildVariantsIndependentFilesDoNotExplode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(variants) > 40 {
-		t.Fatalf("variants = %d, want at most base, singles, prefixes, consecutive unions and the all-on context", len(variants))
+	if len(variants) > 55 {
+		t.Fatalf("variants = %d, want a linear number of contexts for 10 independent tags", len(variants))
+	}
+}
+
+func TestFloatGuardCgoConstantsAndTypeArguments(t *testing.T) {
+	if os.Getenv("CGO_ENABLED") == "0" {
+		t.Skip("cgo disabled")
+	}
+	// Macro constants keep their values in dimensions and indices, and a
+	// generic type argument is a type position, not an index.
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {Data: []byte("package probe\n")},
+		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* #define LEN 2\n#define IDX 1 */\nimport \"C\"\n\ntype Marker[T any] struct{}\n\nvar _ Marker[C.int]\nvar sized [C.LEN]int = [2]int{}\nvar _ = sized[C.IDX]\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("cgo constants: %v", err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("float violations = %q, want none", found)
 	}
 }
 
@@ -1296,6 +1316,45 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 			}
 		}
 	}
+	// Windows and strided prefixes over positive solutions cover exact
+	// subsets such as d,e,f alone and a,c,e,g, in key order.
+	var posSols []map[string]bool
+	for _, solution := range byKey {
+		allTrue := len(solution) > 0
+		for _, v := range solution {
+			if !v {
+				allTrue = false
+			}
+		}
+		if allTrue {
+			posSols = append(posSols, solution)
+		}
+	}
+	for i := range posSols {
+		if i+1 < len(posSols) {
+			if merged, ok := mergeAssignments(posSols[i], posSols[i+1], isPlatform); ok {
+				add(merged)
+			}
+		}
+		if i+2 < len(posSols) {
+			if pair, ok := mergeAssignments(posSols[i], posSols[i+1], isPlatform); ok {
+				if merged, ok := mergeAssignments(pair, posSols[i+2], isPlatform); ok {
+					add(merged)
+				}
+			}
+		}
+	}
+	for stride := 2; stride <= 3; stride++ {
+		for offset := 0; offset < stride; offset++ {
+			acc := map[string]bool{}
+			for i := offset; i < len(posSols); i += stride {
+				if next, ok := mergeAssignments(acc, posSols[i], isPlatform); ok {
+					acc = next
+					add(acc)
+				}
+			}
+		}
+	}
 	return variants, nil
 }
 
@@ -1321,7 +1380,7 @@ func assignmentKey(assignment map[string]bool) string {
 // as soon as emit returns false. Platform tags are evaluated from the
 // running toolchain, never assigned.
 func walkSolutions(expr constraint.Expr, want bool, assignment map[string]bool, isPlatform func(string) bool, active func(string) bool, reverse bool, emit func(map[string]bool) bool) bool {
-	tags := orderedCustomTags(expr, isPlatform)
+	tags := orderedCustomTags(expr, isPlatform, active)
 	wantValue := 0
 	if want {
 		wantValue = 1
@@ -1409,7 +1468,7 @@ func evalPartial(expr constraint.Expr, assignment map[string]bool, isPlatform fu
 	return -1
 }
 
-func orderedCustomTags(expr constraint.Expr, isPlatform func(string) bool) []string {
+func orderedCustomTags(expr constraint.Expr, isPlatform func(string) bool, active func(string) bool) []string {
 	type tagInfo struct {
 		tag    string
 		count  int
@@ -1449,11 +1508,44 @@ func orderedCustomTags(expr constraint.Expr, isPlatform func(string) bool) []str
 		}
 	}
 	visit(expr, false)
-	// Tags mentioned both positively and negatively first (a contradiction
-	// such as (z && !z) then prunes immediately), then most frequently
-	// mentioned, then by appearance.
+	// Tags in a subexpression that is constant regardless of their value
+	// (a contradiction or tautology over a single tag) come first, then
+	// tags mentioned in both polarities, then most frequent, then appearance.
+	forced := map[string]bool{}
+	var collect func(e constraint.Expr)
+	collect = func(e constraint.Expr) {
+		tags := distinctCustomTags(e, isPlatform)
+		if len(tags) == 1 {
+			tag := tags[0]
+			withTrue := evalPartial(e, map[string]bool{tag: true}, isPlatform, active)
+			withFalse := evalPartial(e, map[string]bool{tag: false}, isPlatform, active)
+			if withTrue >= 0 && withTrue == withFalse {
+				forced[tag] = true
+			}
+		}
+		switch e := e.(type) {
+		case *constraint.NotExpr:
+			collect(e.X)
+		case *constraint.AndExpr:
+			collect(e.X)
+			collect(e.Y)
+		case *constraint.OrExpr:
+			collect(e.X)
+			collect(e.Y)
+		}
+	}
+	collect(expr)
+	// Forced tags (constant single-tag subexpressions) first, then tags
+	// mentioned in both polarities, then most frequently mentioned, then
+	// by appearance.
 	slices.SortFunc(order, func(a, b string) int {
 		ia, ib := infos[a], infos[b]
+		if forced[a] != forced[b] {
+			if forced[a] {
+				return -1
+			}
+			return 1
+		}
 		ca, cb := ia.pos && ia.neg, ib.pos && ib.neg
 		if ca != cb {
 			if ca {
@@ -1467,6 +1559,31 @@ func orderedCustomTags(expr constraint.Expr, isPlatform func(string) bool) []str
 		return ia.appear - ib.appear
 	})
 	return order
+}
+
+func distinctCustomTags(expr constraint.Expr, isPlatform func(string) bool) []string {
+	var tags []string
+	seen := map[string]bool{}
+	var visit func(constraint.Expr)
+	visit = func(e constraint.Expr) {
+		switch e := e.(type) {
+		case *constraint.TagExpr:
+			if !isPlatform(e.Tag) && !seen[e.Tag] {
+				seen[e.Tag] = true
+				tags = append(tags, e.Tag)
+			}
+		case *constraint.NotExpr:
+			visit(e.X)
+		case *constraint.AndExpr:
+			visit(e.X)
+			visit(e.Y)
+		case *constraint.OrExpr:
+			visit(e.X)
+			visit(e.Y)
+		}
+	}
+	visit(expr)
+	return tags
 }
 
 func contextFor(base build.Context, assignment map[string]bool, isPlatform func(string) bool) build.Context {
@@ -1563,7 +1680,8 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 	// comment attached to import "C" counts as preamble: Go comments elsewhere
 	// may mention former signatures and must not change types.
 	cFloat := map[string]string{}
-	preamble := stripCComments(cgoPreamble(file, fset, src))
+	constValues := map[string]string{}
+	preamble := stripInactiveBranches(stripCComments(cgoPreamble(file, fset, src)))
 	// Follow quoted #includes so typedefs and declarations from local
 	// headers count too, resolving nested includes relative to the header
 	// that includes them.
@@ -1586,7 +1704,7 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 		if err != nil {
 			continue
 		}
-		text := stripCComments(string(data))
+		text := stripInactiveBranches(stripCComments(string(data)))
 		preamble += "\n" + text
 		headerDir := pathpkg.Join(ref.dir, pathpkg.Dir(ref.name))
 		for _, m := range includeRe.FindAllStringSubmatch(text, -1) {
@@ -1642,7 +1760,7 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 	// Object-like macros (#define sqrt rf_sqrt) take the target's type: if
 	// the target is declared non-floating, the macro name is too. Macros
 	// expanding to a numeric literal take the literal's type.
-	macroRe := regexp.MustCompile(`#define\s+([A-Za-z_]\w*)(?:\([^)]*\))?\s+([A-Za-z_]\w*)`)
+	macroRe := regexp.MustCompile(`#define\s+([A-Za-z_]\w*)(?:\([^)]*\))?\s+\(?([A-Za-z_]\w*)\)?`)
 	for _, match := range macroRe.FindAllStringSubmatch(preamble, -1) {
 		if cFloat[match[2]] != "" {
 			cFloat[match[1]] = cFloat[match[2]]
@@ -1651,7 +1769,7 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 			declared[match[1]] = true
 		}
 	}
-	macroLitRe := regexp.MustCompile(`#define\s+([A-Za-z_]\w*)\s+(-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)[fFlL]*\b`)
+	macroLitRe := regexp.MustCompile(`#define\s+([A-Za-z_]\w*)\s+\(?(-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)\)?[fFlL]*\b`)
 	for _, match := range macroLitRe.FindAllStringSubmatch(preamble, -1) {
 		body := match[2]
 		lower := strings.ToLower(body)
@@ -1661,6 +1779,7 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 			cFloat[match[1]] = "float64"
 		} else {
 			declared[match[1]] = true
+			constValues[match[1]] = body
 		}
 	}
 	type edit struct {
@@ -1699,6 +1818,16 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 	}
 	var stack []ast.Node
 	needUnsafe := false
+	unsafeName := "unsafe"
+	unsafeFound := false
+	for _, spec := range file.Imports {
+		if spec.Path.Value == `"unsafe"` {
+			unsafeFound = true
+			if spec.Name != nil {
+				unsafeName = spec.Name.Name
+			}
+		}
+	}
 	ast.Inspect(file, func(node ast.Node) bool {
 		if node == nil {
 			stack = stack[:len(stack)-1]
@@ -1731,8 +1860,12 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 				case sel.Sel.Name == "CString":
 					retType = "*byte"
 				case sel.Sel.Name == "malloc" || sel.Sel.Name == "calloc" || sel.Sel.Name == "realloc":
-					retType = "unsafe.Pointer"
-					needUnsafe = true
+					if unsafeName == "." {
+						retType = "Pointer"
+					} else {
+						retType = unsafeName + ".Pointer"
+					}
+					needUnsafe = !unsafeFound
 				case sel.Sel.Name == "GoString" || sel.Sel.Name == "GoStringN":
 					retType = "string"
 				case cLongFuncs[sel.Sel.Name]:
@@ -1752,7 +1885,7 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 		case *ast.SelectorExpr:
 			if sel, ok := cSelector(n); ok {
 				repl := "0"
-				if r := constContextRepl(stack, n); r != "" {
+				if r := constContextRepl(stack, n, sel.Sel.Name, constValues); r != "" {
 					repl = r
 				} else if isTypeContext(stack, n) {
 					repl = "int64"
@@ -1785,16 +1918,8 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 	})
 
 	if needUnsafe {
-		importsUnsafe := false
-		for _, spec := range file.Imports {
-			if spec.Path.Value == `"unsafe"` {
-				importsUnsafe = true
-			}
-		}
-		if !importsUnsafe {
-			at := offset(file.Name.End())
-			edits = append(edits, edit{at, at, "\nimport \"unsafe\""})
-		}
+		at := offset(file.Name.End())
+		edits = append(edits, edit{at, at, ";import \"unsafe\""})
 	}
 
 	slices.SortFunc(edits, func(a, b edit) int {
@@ -1940,7 +2065,7 @@ func dummyFuncText(retType string, count int) string {
 	switch {
 	case retType == "string":
 		zero = `""`
-	case retType == "unsafe.Pointer" || strings.HasPrefix(retType, "*"):
+	case retType == "unsafe.Pointer" || retType == "Pointer" || strings.HasPrefix(retType, "*"):
 		zero = "nil"
 	}
 	if count == 1 {
@@ -1998,13 +2123,14 @@ func stripCComments(s string) string {
 	return b.String()
 }
 
-// stripInactiveBranches drops lines inside `#if 0 ... #endif` blocks
-// (honouring nesting and `#else` of a zero branch). Unknown conditions keep
-// both branches, matching the previous union of declarations.
+// stripInactiveBranches drops lines in preprocessor branches whose
+// condition evaluates to false (`#if 0`, `#if 0 || 0`, ...), honouring
+// nesting and `#else`. Unknown conditions keep both branches, matching the
+// previous union of declarations.
 func stripInactiveBranches(text string) string {
 	type frame struct {
-		active  bool
-		wasZero bool
+		active bool
+		taken  bool // a branch condition evaluated true
 	}
 	var stack []frame
 	isActive := func() bool {
@@ -2015,19 +2141,34 @@ func stripInactiveBranches(text string) string {
 		}
 		return true
 	}
+	parentActive := func() bool {
+		for _, f := range stack[:len(stack)-1] {
+			if !f.active {
+				return false
+			}
+		}
+		return true
+	}
 	var out []string
 	for _, line := range strings.Split(text, "\n") {
 		trimmed := strings.TrimSpace(line)
 		switch {
-		case strings.HasPrefix(trimmed, "#if 0"):
-			stack = append(stack, frame{active: false, wasZero: true})
-			continue
 		case strings.HasPrefix(trimmed, "#if"):
-			stack = append(stack, frame{active: isActive()})
+			cond := strings.TrimSpace(strings.TrimPrefix(trimmed, "#if"))
+			parent := isActive()
+			switch value, known := evalHashIf(cond); {
+			case known && value == 0:
+				stack = append(stack, frame{active: false})
+			case known:
+				stack = append(stack, frame{active: parent, taken: true})
+			default:
+				stack = append(stack, frame{active: parent})
+			}
 			continue
-		case strings.HasPrefix(trimmed, "#else"):
-			if len(stack) > 0 && stack[len(stack)-1].wasZero {
-				stack[len(stack)-1].active = true
+		case strings.HasPrefix(trimmed, "#else"), strings.HasPrefix(trimmed, "#elif"):
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				top.active = parentActive() && !top.taken
 			}
 			continue
 		case strings.HasPrefix(trimmed, "#endif"):
@@ -2043,10 +2184,170 @@ func stripInactiveBranches(text string) string {
 	return strings.Join(out, "\n")
 }
 
+// evalHashIf evaluates a simple preprocessor condition: integer literals,
+// identifiers (undefined macros are 0), parentheses and the logical and
+// comparison operators !, &&, ||, ==, !=, <, <=, >, >=. The second result
+// is false when the expression uses anything else.
+func evalHashIf(cond string) (int, bool) {
+	p := &hashIfParser{tokens: tokenizeHashIf(cond), ok: true}
+	value := p.parseOr()
+	if !p.ok || p.pos != len(p.tokens) {
+		return 0, false
+	}
+	return value, true
+}
+
+type hashIfParser struct {
+	tokens []string
+	pos    int
+	ok     bool
+}
+
+func (p *hashIfParser) peek() string {
+	if p.pos >= len(p.tokens) {
+		return ""
+	}
+	return p.tokens[p.pos]
+}
+
+func (p *hashIfParser) parseOr() int {
+	value := p.parseAnd()
+	for p.peek() == "||" {
+		p.pos++
+		right := p.parseAnd()
+		if value != 0 || right != 0 {
+			value = 1
+		} else {
+			value = 0
+		}
+	}
+	return value
+}
+
+func (p *hashIfParser) parseAnd() int {
+	value := p.parseCmp()
+	for p.peek() == "&&" {
+		p.pos++
+		right := p.parseCmp()
+		if value != 0 && right != 0 {
+			value = 1
+		} else {
+			value = 0
+		}
+	}
+	return value
+}
+
+func (p *hashIfParser) parseCmp() int {
+	value := p.parseUnary()
+	switch op := p.peek(); op {
+	case "==", "!=", "<", ">", "<=", ">=":
+		p.pos++
+		right := p.parseUnary()
+		matched := map[string]bool{
+			"==": value == right, "!=": value != right,
+			"<": value < right, ">": value > right,
+			"<=": value <= right, ">=": value >= right,
+		}
+		if matched[op] {
+			return 1
+		}
+		return 0
+	}
+	return value
+}
+
+func (p *hashIfParser) parseUnary() int {
+	switch p.peek() {
+	case "!":
+		p.pos++
+		if p.parseUnary() == 0 {
+			return 1
+		}
+		return 0
+	case "(":
+		p.pos++
+		value := p.parseOr()
+		if p.peek() != ")" {
+			p.ok = false
+			return 0
+		}
+		p.pos++
+		return value
+	case "-":
+		p.pos++
+		return -p.parseUnary()
+	case "+":
+		p.pos++
+		return p.parseUnary()
+	}
+	return p.parsePrimary()
+}
+
+func (p *hashIfParser) parsePrimary() int {
+	token := p.peek()
+	if token == "" || token == "?" {
+		p.ok = false
+		return 0
+	}
+	p.pos++
+	if token[0] >= '0' && token[0] <= '9' {
+		value, err := strconv.ParseInt(token, 0, 64)
+		if err != nil {
+			p.ok = false
+			return 0
+		}
+		return int(value)
+	}
+	// An identifier: an undefined macro evaluates to 0.
+	return 0
+}
+
+func tokenizeHashIf(s string) []string {
+	var tokens []string
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == ' ' || c == '\t':
+			i++
+		case c >= '0' && c <= '9':
+			j := i
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == 'x' || s[j] == 'X' ||
+				(s[j] >= 'a' && s[j] <= 'f') || (s[j] >= 'A' && s[j] <= 'F')) {
+				j++
+			}
+			tokens = append(tokens, s[i:j])
+			i = j
+		case c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			j := i
+			for j < len(s) && (s[j] == '_' || (s[j] >= '0' && s[j] <= '9') ||
+				(s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
+				j++
+			}
+			tokens = append(tokens, s[i:j])
+			i = j
+		case strings.ContainsRune("()!&|<>=+-", rune(c)):
+			if i+1 < len(s) && (s[i+1] == '&' || s[i+1] == '|' || s[i+1] == '=') {
+				tokens = append(tokens, s[i:i+2])
+				i += 2
+			} else {
+				tokens = append(tokens, s[i:i+1])
+				i++
+			}
+		default:
+			tokens = append(tokens, "?")
+			i++
+		}
+	}
+	return tokens
+}
+
 // constContextRepl returns the replacement for a selector in a constant
-// context (array length, index), or "" outside one. Lengths get 1 so
-// indexing the resulting array at 0 stays valid.
-func constContextRepl(stack []ast.Node, node ast.Node) string {
+// context (array length, index), or "" outside one. Macro constants keep
+// their declared value; otherwise lengths get 1 and indices 0 so the
+// resulting code still type-checks. A generic instantiation argument
+// (Marker[C.int]) is a type position, not an index.
+func constContextRepl(stack []ast.Node, node ast.Node, name string, consts map[string]string) string {
 	for i := len(stack) - 1; i >= 0; i-- {
 		child := node
 		if i+1 < len(stack) {
@@ -2057,17 +2358,29 @@ func constContextRepl(stack []ast.Node, node ast.Node) string {
 			continue
 		case *ast.ArrayType:
 			if p.Len != nil && child == ast.Expr(p.Len) {
+				if v := consts[name]; v != "" {
+					return v
+				}
 				return "1"
 			}
 			return ""
 		case *ast.IndexExpr:
 			if child == ast.Expr(p.Index) {
+				if isTypeContext(stack[:i], p) {
+					return ""
+				}
+				if v := consts[name]; v != "" {
+					return v
+				}
 				return "0"
 			}
 			return ""
 		case *ast.SliceExpr:
 			if (p.Low != nil && child == ast.Expr(p.Low)) ||
 				(p.High != nil && child == ast.Expr(p.High)) {
+				if v := consts[name]; v != "" {
+					return v
+				}
 				return "0"
 			}
 			return ""
