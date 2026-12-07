@@ -85,7 +85,6 @@ var (
 	numberRe    = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
 	dniRe       = regexp.MustCompile(`\d{8}[ -]?[A-Z]`)
 	nieRe       = regexp.MustCompile(`[XYZ]\d{7}[ -]?[A-Z]`)
-	phoneRe     = regexp.MustCompile(`\+?\d[\d\s().-]{4,}\d`)
 	uuidRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	ibanScanRe  = regexp.MustCompile(`[A-Z]{2}\d{2}[A-Z0-9]{11,32}`)
 	ibanShapeRe = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
@@ -200,18 +199,8 @@ func valuePIIKinds(value string) []PIIKind {
 	if containsValidIBAN(value) {
 		kinds = append(kinds, PIIBankAccount)
 	}
-	// Check phone numbers per segment, skipping a segment that is an IBAN
-	// so its digit groups are not mistaken for a phone.
-	for _, segment := range strings.FieldsFunc(value, func(r rune) bool {
-		return r == ',' || r == ';' || r == '\n'
-	}) {
-		if containsValidIBAN(segment) {
-			continue
-		}
-		if looksLikePhone(segment) {
-			kinds = append(kinds, PIIPhone)
-			break
-		}
+	if hasPhoneOutsideIBAN(value) {
+		kinds = append(kinds, PIIPhone)
 	}
 	if looksLikeNationalID(value) {
 		kinds = append(kinds, PIINationalID)
@@ -219,35 +208,97 @@ func valuePIIKinds(value string) []PIIKind {
 	return kinds
 }
 
-func looksLikePhone(value string) bool {
+// hasPhoneOutsideIBAN finds phone numbers in the value without mistaking the
+// digit groups of an IBAN for a phone. Tokens are normalized (punctuation and
+// labels such as pago:), IBAN token ranges are masked, and phones are checked
+// both inside a token and across up to six tokens.
+func hasPhoneOutsideIBAN(value string) bool {
 	if uuidRe.MatchString(strings.TrimSpace(value)) {
 		return false
 	}
 	if phoneFormatted(value) {
 		return true
 	}
-	// Phones may be embedded in a note ("Llamar al +52 …, gracias"). Only
-	// accept candidates delimited by non-word characters so digit runs
-	// inside an IBAN or an opaque code are not mistaken for phones.
-	for _, location := range phoneRe.FindAllStringIndex(value, -1) {
-		start, end := location[0], location[1]
-		if start > 0 {
-			r, _ := utf8.DecodeLastRuneInString(value[:start])
-			if unicode.IsLetter(r) || unicode.IsDigit(r) {
-				continue
+	tokens := normalizedIBANTokens(value)
+	masked := make([]bool, len(tokens))
+	for i := 0; i < len(tokens); i++ {
+		for j := i + 1; j <= len(tokens); j++ {
+			candidate := strings.Join(tokens[i:j], "")
+			if len(candidate) > 34 {
+				break
+			}
+			if validIBAN(candidate) || ibanShapeRe.MatchString(candidate) {
+				for k := i; k < j; k++ {
+					masked[k] = true
+				}
 			}
 		}
-		if end < len(value) {
-			r, _ := utf8.DecodeRuneInString(value[end:])
-			if unicode.IsLetter(r) || unicode.IsDigit(r) {
-				continue
+	}
+	for i := range tokens {
+		if masked[i] {
+			continue
+		}
+		if intraTokenPhone(tokens[i]) {
+			return true
+		}
+		for j := i + 1; j <= len(tokens) && j-i <= 6; j++ {
+			if masked[j-1] {
+				break
+			}
+			if phoneFormatted(strings.Join(tokens[i:j], " ")) {
+				return true
 			}
 		}
-		if phoneFormatted(value[start:end]) {
+	}
+	return false
+}
+
+func normalizedIBANTokens(value string) []string {
+	tokens := strings.Fields(strings.ToUpper(value))
+	kept := tokens[:0]
+	for _, token := range tokens {
+		token = strings.Trim(token, `()[]{}<>,;:.!?'"`)
+		for _, separator := range []string{":", "=", "."} {
+			if i := strings.LastIndex(token, separator); i >= 0 {
+				token = token[i+1:]
+			}
+		}
+		if token != "" {
+			kept = append(kept, token)
+		}
+	}
+	return kept
+}
+
+// intraTokenPhone scans a token such as pedido42-5551234567, starting a
+// candidate after any non-alphanumeric boundary.
+func intraTokenPhone(token string) bool {
+	for start := 0; start < len(token); start++ {
+		c := token[start]
+		if c != '+' && (c < '0' || c > '9') {
+			continue
+		}
+		if start > 0 && isWordByte(token[start-1]) {
+			continue
+		}
+		end := start
+		for end < len(token) && phoneByte(token[end]) {
+			end++
+		}
+		candidate := strings.TrimRight(token[start:end], " .-()")
+		if phoneFormatted(candidate) {
 			return true
 		}
 	}
 	return false
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func phoneByte(b byte) bool {
+	return (b >= '0' && b <= '9') || b == '+' || b == ' ' || b == '-' || b == '.' || b == '(' || b == ')'
 }
 
 func phoneFormatted(value string) bool {
@@ -345,16 +396,8 @@ func containsValidIBAN(value string) bool {
 		}
 	}
 	// Whitespace-separated IBAN: try every consecutive token window after
-	// trimming surrounding punctuation and dropping empty tokens.
-	tokens := strings.Fields(upper)
-	kept := tokens[:0]
-	for _, token := range tokens {
-		token = strings.Trim(token, `()[]{}<>,;:.!?'"`)
-		if token != "" {
-			kept = append(kept, token)
-		}
-	}
-	tokens = kept
+	// trimming surrounding punctuation, dropping empty tokens and labels.
+	tokens := normalizedIBANTokens(value)
 	for i := 0; i < len(tokens); i++ {
 		for j := i + 1; j <= len(tokens); j++ {
 			candidate := strings.Join(tokens[i:j], "")
@@ -390,7 +433,7 @@ func validIBAN(candidate string) bool {
 func safeFieldName(field string) bool {
 	return safeFieldRe.MatchString(field) &&
 		!emailRe.MatchString(field) &&
-		!looksLikePhone(field) &&
+		!hasPhoneOutsideIBAN(field) &&
 		!containsValidIBAN(field) &&
 		!looksLikeNationalID(field)
 }
