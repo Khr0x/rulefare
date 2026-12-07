@@ -378,7 +378,7 @@ func TestBuildVariantsIndependentFilesDoNotExplode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(variants) > 600 {
+	if len(variants) > 1200 {
 		t.Fatalf("variants = %d, want a bounded number of contexts for 10 independent tags", len(variants))
 	}
 }
@@ -442,9 +442,13 @@ func TestFloatGuardTautologyContradictionIsFast(t *testing.T) {
 		"internal/probe/probe.go": {Data: []byte(src)},
 		"internal/probe/ok.go":    {Data: []byte("package probe\n")},
 	}
+	walkStepCount = 0
 	start := time.Now()
 	found, err := floatViolations(fsys, "internal")
-	t.Logf("elapsed %v found=%v err=%v", time.Since(start), found, err)
+	t.Logf("elapsed %v steps=%d found=%v err=%v", time.Since(start), walkStepCount, found, err)
+	if walkStepCount > 5000 {
+		t.Fatalf("search visited %d states, want at most 5000", walkStepCount)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,9 +473,11 @@ func TestFloatGuardCgoHeaderMacroState(t *testing.T) {
 		t.Fatalf("probe: %v", err)
 	}
 	t.Logf("found=%v", found)
-	// Rate (double via header macro) must flag; Version/Eq/Ptr must not error.
-	if !slices.Contains(found, "internal/probe/cgo.go:32: float64") {
-		t.Fatalf("expected Rate flagged at line 32, got %v", found)
+	// Only Rate is floating-point: Version is a string macro, Eq selects
+	// the int branch (2 == 2 < 3 is false), Ptr is a valid unsafe.Pointer.
+	want := []string{"internal/probe/cgo.go:32: float64"}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want exactly %q", found, want)
 	}
 }
 
@@ -1475,7 +1481,7 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 			subset(set)
 		}
 	}
-	if len(posTags) <= 8 {
+	if len(posTags) <= 10 {
 		for mask := 0; mask < 1<<len(posTags); mask++ {
 			var set []string
 			for i, tag := range posTags {
@@ -1485,20 +1491,34 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 			}
 			subset(set)
 		}
-	}
-	// Sliding windows of nine consecutive positive tags, all subsets of
-	// each, bounded by a global cap on subset contexts (generated in order,
-	// so earlier windows keep their coverage when tags are appended).
-	for start := 0; start+9 <= len(posTags) && len(variants) < 512; start++ {
-		window := posTags[start : start+9]
-		for mask := 0; mask < 1<<9 && len(variants) < 512; mask++ {
-			var set []string
-			for i, tag := range window {
-				if mask>>i&1 == 1 {
-					set = append(set, tag)
+	} else {
+		// Sliding windows of ten consecutive positive tags, all subsets of
+		// each, bounded by a global cap on contexts (generated in order, so
+		// earlier windows keep their coverage when tags are appended). If
+		// the cap truncates generation, coverage is reported incomplete
+		// instead of silently passing.
+		truncated := false
+		for start := 0; start+10 <= len(posTags); start++ {
+			window := posTags[start : start+10]
+			for mask := 0; mask < 1<<10; mask++ {
+				if len(variants) >= 2048 {
+					truncated = true
+					break
 				}
+				var set []string
+				for i, tag := range window {
+					if mask>>i&1 == 1 {
+						set = append(set, tag)
+					}
+				}
+				subset(set)
 			}
-			subset(set)
+			if truncated {
+				break
+			}
+		}
+		if truncated {
+			return nil, fmt.Errorf("tag subset coverage incomplete: %d positive tags exceed the supported matrix", len(posTags))
 		}
 	}
 	// Deduplicate only the subset-family contexts by file selection across
@@ -1555,6 +1575,8 @@ func assignmentKey(assignment map[string]bool) string {
 // therefore detected without enumerating unrelated alternatives. It stops
 // as soon as emit returns false. Platform tags are evaluated from the
 // running toolchain, never assigned.
+var walkStepCount int
+
 func walkSolutions(expr constraint.Expr, want bool, assignment map[string]bool, isPlatform func(string) bool, active func(string) bool, reverse bool, emit func(map[string]bool) bool) bool {
 	tags := orderedCustomTags(expr, isPlatform, active)
 	wantValue := 0
@@ -1662,6 +1684,7 @@ func walkSolutions(expr constraint.Expr, want bool, assignment map[string]bool, 
 	}
 	var rec func(current map[string]bool) bool
 	rec = func(current map[string]bool) bool {
+		walkStepCount++
 		switch evalPartial(expr, current, isPlatform, active) {
 		case wantValue:
 			return emit(cloneAssignment(current))
@@ -1988,11 +2011,12 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 	cFloat := map[string]string{}
 	constValues := map[string]string{}
 	macroVars := map[string]int{}
+	macroBodies := map[string]string{}
 	definedMacros := map[string]bool{}
 	seenHeaders := map[string]bool{}
 	var expand func(text, dir string) string
 	expand = func(text, dir string) string {
-		return filterPreprocessor(text, macroVars, definedMacros, func(name string) (string, bool) {
+		return filterPreprocessor(text, macroVars, definedMacros, macroBodies, func(name string) (string, bool) {
 			resolved := pathpkg.Join(dir, name)
 			if seenHeaders[resolved] {
 				return "", true
@@ -2050,6 +2074,70 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 		if resolved := resolve(match[1]); resolved != "" {
 			cFloat[match[2]] = resolved
 		}
+	}
+	// Struct and union declarations from the preamble keep their fields:
+	// a Go composite literal of the synthetic struct type reports the
+	// effective field types instead of erasing the whole literal to 0.
+	type cField struct{ name, goType string }
+	cStructs := map[string][]cField{}
+	structRe := regexp.MustCompile(`(?s)\b(?:struct|union)\s+([A-Za-z_]\w*)\s*\{([^}]*)\}`)
+	for _, match := range structRe.FindAllStringSubmatch(preamble, -1) {
+		var fields []cField
+		for _, decl := range strings.Split(match[2], ";") {
+			decl = strings.TrimSpace(decl)
+			if decl == "" {
+				continue
+			}
+			pointer := strings.Contains(decl, "*")
+			tokens := strings.FieldsFunc(strings.ReplaceAll(decl, "*", " "), func(r rune) bool {
+				return r == ' ' || r == '\t' || r == '[' || r == ':'
+			})
+			if len(tokens) < 2 {
+				continue
+			}
+			goType := "int64"
+			for _, tok := range tokens[:len(tokens)-1] {
+				if resolved := resolve(tok); resolved != "" {
+					goType = resolved
+					break
+				}
+				switch tok {
+				case "double":
+					goType = "float64"
+				case "float":
+					goType = "float32"
+				case "char":
+					goType = "byte"
+				default:
+					continue
+				}
+				break
+			}
+			if pointer {
+				goType = "*" + goType
+			}
+			fields = append(fields, cField{name: tokens[len(tokens)-1], goType: goType})
+		}
+		if len(fields) > 0 {
+			cStructs[match[1]] = fields
+		}
+	}
+	structTypeText := func(selName string) string {
+		for _, prefix := range []string{"struct_", "union_"} {
+			if !strings.HasPrefix(selName, prefix) {
+				continue
+			}
+			fields, ok := cStructs[strings.TrimPrefix(selName, prefix)]
+			if !ok {
+				return ""
+			}
+			parts := make([]string, len(fields))
+			for i, f := range fields {
+				parts[i] = f.name + " " + f.goType
+			}
+			return "struct{" + strings.Join(parts, "; ") + "}"
+		}
+		return ""
 	}
 	// Macro definitions are collected in textual order (last definition
 	// wins, #undef removes), then classified to a fixpoint so integer
@@ -2207,6 +2295,8 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 					retType = "float32"
 				case cFloat[sel.Sel.Name] != "":
 					retType = cFloat[sel.Sel.Name]
+				case structTypeText(sel.Sel.Name) != "":
+					retType = structTypeText(sel.Sel.Name)
 				case resolve(sel.Sel.Name) != "":
 					retType = resolve(sel.Sel.Name)
 				case declared[sel.Sel.Name]:
@@ -2233,8 +2323,14 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 				edits = append(edits, edit{offset(n.Fun.Pos()), offset(n.Fun.End()), repl})
 			}
 		case *ast.CompositeLit:
-			if _, ok := cSelector(n.Type); ok {
-				edits = append(edits, edit{offset(n.Pos()), offset(n.End()), "0"})
+			if sel, ok := cSelector(n.Type); ok {
+				if text := structTypeText(sel.Sel.Name); text != "" {
+					// Keep the elements (and their rewrites): only the
+					// type position becomes the synthetic struct type.
+					edits = append(edits, edit{offset(n.Type.Pos()), offset(n.Type.End()), text})
+				} else {
+					edits = append(edits, edit{offset(n.Pos()), offset(n.End()), "0"})
+				}
 			}
 		case *ast.SelectorExpr:
 			if sel, ok := cSelector(n); ok {
@@ -2252,6 +2348,8 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 						repl = "byte"
 					case cFloat[sel.Sel.Name] != "":
 						repl = cFloat[sel.Sel.Name]
+					case structTypeText(sel.Sel.Name) != "":
+						repl = structTypeText(sel.Sel.Name)
 					case resolve(sel.Sel.Name) != "":
 						repl = resolve(sel.Sel.Name)
 					}
@@ -2421,6 +2519,8 @@ func dummyFuncText(retType string, count int) string {
 	switch {
 	case retType == "string":
 		zero = `""`
+	case strings.HasPrefix(retType, "struct{"):
+		zero = retType + "{}"
 	case strings.HasSuffix(retType, "Pointer") || strings.HasPrefix(retType, "*"):
 		zero = "nil"
 	}
@@ -2485,7 +2585,7 @@ func stripCComments(s string) string {
 // defined macros and their integer values in vars/defined (shared across
 // includes, in inclusion order), and expands quoted #includes in place
 // through includefn. Unknown #if conditions keep both branches.
-func filterPreprocessor(text string, vars map[string]int, defined map[string]bool, includefn func(name string) (string, bool)) string {
+func filterPreprocessor(text string, vars map[string]int, defined map[string]bool, bodies map[string]string, includefn func(name string) (string, bool)) string {
 	if vars == nil {
 		vars = map[string]int{}
 	}
@@ -2526,9 +2626,7 @@ func filterPreprocessor(text string, vars map[string]int, defined map[string]boo
 				}
 				defined[name] = true
 				if hasBody {
-					if value, known := evalHashIf(strings.TrimSpace(body), vars); known {
-						vars[name] = value
-					}
+					bodies[name] = strings.TrimSpace(body)
 				}
 				out = append(out, line)
 			}
@@ -2537,6 +2635,7 @@ func filterPreprocessor(text string, vars map[string]int, defined map[string]boo
 				name := strings.TrimSpace(strings.TrimPrefix(trimmed, "#undef"))
 				delete(vars, name)
 				delete(defined, name)
+				delete(bodies, name)
 				out = append(out, line)
 			}
 		case strings.HasPrefix(trimmed, "#ifdef "):
@@ -2566,7 +2665,7 @@ func filterPreprocessor(text string, vars map[string]int, defined map[string]boo
 					top.active = false
 				} else {
 					cond := strings.TrimSpace(strings.TrimPrefix(trimmed, "#elif"))
-					switch value, known := evalHashIf(cond, vars); {
+					switch value, known := evalHashIf(cond, vars, bodies); {
 					case known && value != 0:
 						top.active = parentActive()
 						top.taken = true
@@ -2580,7 +2679,7 @@ func filterPreprocessor(text string, vars map[string]int, defined map[string]boo
 		case strings.HasPrefix(trimmed, "#if"):
 			cond := strings.TrimSpace(strings.TrimPrefix(trimmed, "#if"))
 			parent := isActive()
-			switch value, known := evalHashIf(cond, vars); {
+			switch value, known := evalHashIf(cond, vars, bodies); {
 			case known && value == 0:
 				stack = append(stack, frame{active: false})
 			case known:
@@ -2612,8 +2711,12 @@ var includeQuotedRe = regexp.MustCompile(`#include\s*"([^"]+)"`)
 // identifiers resolved through vars (undefined macros are 0), parentheses
 // and the logical, comparison and arithmetic operators. The second result
 // is false when the expression uses anything else.
-func evalHashIf(cond string, vars map[string]int) (int, bool) {
-	p := &hashIfParser{tokens: tokenizeHashIf(cond), ok: true, vars: vars}
+func evalHashIf(cond string, vars map[string]int, bodies ...map[string]string) (int, bool) {
+	var bodyMap map[string]string
+	if len(bodies) > 0 {
+		bodyMap = bodies[0]
+	}
+	p := &hashIfParser{tokens: tokenizeHashIf(cond), ok: true, vars: vars, bodies: bodyMap}
 	value := p.parseOr()
 	if !p.ok || p.pos != len(p.tokens) {
 		return 0, false
@@ -2626,6 +2729,8 @@ type hashIfParser struct {
 	pos    int
 	ok     bool
 	vars   map[string]int
+	bodies map[string]string
+	depth  int
 }
 
 func (p *hashIfParser) peek() string {
@@ -2788,7 +2893,15 @@ func (p *hashIfParser) parsePrimary() int {
 		}
 		return int(value)
 	}
-	// An identifier resolves through defined macros (0 when undefined).
+	// An identifier expands through its macro body (late binding, as the
+	// preprocessor does), falling back to the recorded integer value.
+	if body, ok := p.bodies[token]; ok && p.depth < 16 {
+		sub := &hashIfParser{tokens: tokenizeHashIf(body), ok: true, vars: p.vars, bodies: p.bodies, depth: p.depth + 1}
+		value := sub.parseOr()
+		if sub.ok && sub.pos == len(sub.tokens) {
+			return value
+		}
+	}
 	return p.vars[token]
 }
 
