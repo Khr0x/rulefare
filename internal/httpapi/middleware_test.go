@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 var hex32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -33,12 +35,29 @@ func decodeLogs(t *testing.T, raw string) []map[string]any {
 	var lines []map[string]any
 	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
 		var entry map[string]any
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+		decoder := json.NewDecoder(strings.NewReader(line))
+		decoder.UseNumber()
+		if err := decoder.Decode(&entry); err != nil {
 			t.Fatalf("log line is not JSON: %q", line)
 		}
 		lines = append(lines, entry)
 	}
 	return lines
+}
+
+// logInt requires the field to be a JSON integer, not just a number that
+// happens to decode into float64.
+func logInt(t *testing.T, entry map[string]any, key string) int64 {
+	t.Helper()
+	number, ok := entry[key].(json.Number)
+	if !ok {
+		t.Fatalf("%s is not a JSON number: %v", key, entry[key])
+	}
+	value, err := number.Int64()
+	if err != nil {
+		t.Fatalf("%s = %q is not an integer: %v", key, number, err)
+	}
+	return value
 }
 
 func accessLog(t *testing.T, lines []map[string]any) map[string]any {
@@ -67,15 +86,21 @@ func TestObserveLogsOneLinePerRequest(t *testing.T) {
 		t.Fatalf("generated request ID %q is not 32 hex chars", id)
 	}
 	entry := accessLog(t, lines)
-	for key, want := range map[string]any{
-		"level": "INFO", "method": "GET", "path": "/v1/things", "status": 200.0, "bytes": 5.0, "request_id": id,
+	for key, want := range map[string]string{
+		"level": "INFO", "method": "GET", "path": "/v1/things", "request_id": id,
 	} {
 		if entry[key] != want {
 			t.Errorf("%s = %v, want %v", key, entry[key], want)
 		}
 	}
-	if _, ok := entry["duration_ms"].(float64); !ok {
-		t.Errorf("duration_ms missing: %v", entry)
+	if got := logInt(t, entry, "status"); got != 200 {
+		t.Errorf("status = %d, want 200", got)
+	}
+	if got := logInt(t, entry, "bytes"); got != 5 {
+		t.Errorf("bytes = %d, want 5", got)
+	}
+	if got := logInt(t, entry, "duration_us"); got < 0 {
+		t.Errorf("duration_us = %d, want a non-negative integer", got)
 	}
 	if !hex32.MatchString(entry["trace_id"].(string)) {
 		t.Errorf("trace_id %v is not 32 hex chars", entry["trace_id"])
@@ -86,6 +111,22 @@ func TestObserveLogsOneLinePerRequest(t *testing.T) {
 			t.Errorf("logs contain %q: %s", secret, raw)
 		}
 	}
+}
+
+func TestObserveDurationUsesMicroseconds(t *testing.T) {
+	// synctest provides a fake clock: the handler's sleep advances it by
+	// exactly 1500us250ns, so duration_us must be exactly 1500. Capturing the
+	// start time after serving the request would log 0 instead.
+	synctest.Test(t, func(t *testing.T) {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(1500*time.Microsecond + 250*time.Nanosecond)
+			io.WriteString(w, "hello")
+		})
+		_, lines := do(t, h, httptest.NewRequest("GET", "/", nil))
+		if got := logInt(t, accessLog(t, lines), "duration_us"); got != 1500 {
+			t.Fatalf("duration_us = %d, want exactly 1500 microseconds", got)
+		}
+	})
 }
 
 func TestObserveRequestID(t *testing.T) {
@@ -201,7 +242,7 @@ func TestObserveRecoversPanics(t *testing.T) {
 		t.Fatal("panic log must not include the raw panic value")
 	}
 	entry := accessLog(t, lines)
-	if entry["status"] != 500.0 || entry["level"] != "ERROR" || entry["failure"] != "panic" {
+	if logInt(t, entry, "status") != 500 || entry["level"] != "ERROR" || entry["failure"] != "panic" {
 		t.Fatalf("access log = %v", entry)
 	}
 }
@@ -238,7 +279,7 @@ func TestObserveAbortsPanicAfterHeaders(t *testing.T) {
 		t.Fatalf("panic log = %v", panicEntry)
 	}
 	entry := accessLog(t, lines)
-	if entry["status"] != 202.0 || entry["level"] != "ERROR" ||
+	if logInt(t, entry, "status") != 202 || entry["level"] != "ERROR" ||
 		entry["failure"] != "panic" || entry["aborted"] != true {
 		t.Fatalf("access log = %v", entry)
 	}
@@ -279,7 +320,7 @@ func TestObserveAbortsPanicAfterFlush(t *testing.T) {
 		t.Fatalf("panic log = %v", panicEntry)
 	}
 	entry := accessLog(t, lines)
-	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
+	if logInt(t, entry, "status") != 200 || entry["level"] != "ERROR" ||
 		entry["failure"] != "panic" || entry["aborted"] != true {
 		t.Fatalf("access log = %v", entry)
 	}
@@ -331,7 +372,7 @@ func TestObserveEarlyHintsThenPanic(t *testing.T) {
 		t.Fatalf("Content-Type = %q", got)
 	}
 	entry := accessLog(t, decodeLogs(t, logs.String()))
-	if entry["status"] != 500.0 || entry["level"] != "ERROR" || entry["failure"] != "panic" {
+	if logInt(t, entry, "status") != 500 || entry["level"] != "ERROR" || entry["failure"] != "panic" {
 		t.Fatalf("access log = %v", entry)
 	}
 	if _, ok := entry["aborted"]; ok {
@@ -363,7 +404,7 @@ func TestObserveAbortsPanicAfterFailedFlush(t *testing.T) {
 		t.Fatal("handler panic did not abort after a failed flush")
 	}()
 	entry := accessLog(t, decodeLogs(t, logs.String()))
-	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
+	if logInt(t, entry, "status") != 200 || entry["level"] != "ERROR" ||
 		entry["failure"] != "panic" || entry["aborted"] != true {
 		t.Fatalf("access log = %v", entry)
 	}
@@ -389,7 +430,7 @@ func TestObserveRecoversInvalidWriteHeader(t *testing.T) {
 		t.Fatalf("response = %d %q; want 500 with problem+json", resp.StatusCode, body)
 	}
 	entry := accessLog(t, decodeLogs(t, logs.String()))
-	if entry["status"] != 500.0 || entry["failure"] != "panic" {
+	if logInt(t, entry, "status") != 500 || entry["failure"] != "panic" {
 		t.Fatalf("access log = %v", entry)
 	}
 }
@@ -413,7 +454,7 @@ func TestObserveLogsAbortHandler(t *testing.T) {
 	}()
 	lines := decodeLogs(t, logs.String())
 	entry := accessLog(t, lines)
-	if entry["status"] != 200.0 || entry["level"] != "ERROR" ||
+	if logInt(t, entry, "status") != 200 || entry["level"] != "ERROR" ||
 		entry["failure"] != "abort" || entry["aborted"] != true {
 		t.Fatalf("access log = %v", entry)
 	}
@@ -443,7 +484,7 @@ func TestWriteInternalErrorClearsTrailers(t *testing.T) {
 func TestObserveImplicitStatus(t *testing.T) {
 	silent := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
 	_, lines := do(t, silent, httptest.NewRequest("GET", "/", nil))
-	if accessLog(t, lines)["status"] != 200.0 {
+	if logInt(t, accessLog(t, lines), "status") != 200 {
 		t.Fatal("a handler that writes nothing is logged as 200")
 	}
 }

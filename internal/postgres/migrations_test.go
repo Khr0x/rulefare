@@ -107,6 +107,146 @@ func TestBusinessTablesHaveOrganizationID(t *testing.T) {
 	}
 }
 
+// TestSchemaHasNoFloatingPointColumns is the database half of the anti-float
+// guard. Money is stored as BIGINT minor units, so no column may resolve to
+// REAL or DOUBLE PRECISION, including arrays, domains, composites and ranges.
+// information_schema reports domain elements as USER-DEFINED, so the check
+// follows pg_type domain, array, composite and range links to the base type.
+// UNION (not UNION ALL) makes the recursion cycle-safe without an arbitrary
+// depth limit, and the final filter compares built-in type OIDs so a user type
+// named float4 is not a false positive.
+func TestSchemaHasNoFloatingPointColumns(t *testing.T) {
+	pool := pgtest.Schema(t)
+	ctx := context.Background()
+	if _, err := postgres.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+
+	floating := func() []string {
+		rows, err := pool.Query(ctx, `
+			WITH RECURSIVE column_types AS (
+				SELECT a.attrelid, a.attnum, a.attname, a.atttypid AS typid
+				FROM pg_catalog.pg_attribute a
+				JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+				JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = current_schema()
+				  AND c.relkind IN ('r', 'p', 'f', 'm')
+				  AND a.attnum > 0
+				  AND NOT a.attisdropped
+				UNION
+				SELECT ct.attrelid, ct.attnum, ct.attname, next.typid
+				FROM column_types ct
+				JOIN pg_catalog.pg_type t ON t.oid = ct.typid
+				CROSS JOIN LATERAL (
+					SELECT t.typbasetype AS typid
+					WHERE t.typtype = 'd' AND t.typbasetype <> 0
+					UNION ALL
+					SELECT t.typelem
+					WHERE t.typelem <> 0 AND t.typcategory = 'A'
+					UNION ALL
+					SELECT a.atttypid
+					FROM pg_catalog.pg_attribute a
+					WHERE t.typtype = 'c'
+					  AND a.attrelid = t.typrelid
+					  AND a.attnum > 0
+					  AND NOT a.attisdropped
+					UNION ALL
+					SELECT r.rngsubtype
+					FROM pg_catalog.pg_range r
+					WHERE r.rngtypid = t.oid OR r.rngmultitypid = t.oid
+				) next
+			)
+			SELECT DISTINCT c.relname || '.' || ct.attname || ' ' ||
+			       CASE t.typname WHEN 'float4' THEN 'real' ELSE 'double precision' END
+			FROM column_types ct
+			JOIN pg_catalog.pg_class c ON c.oid = ct.attrelid
+			JOIN pg_catalog.pg_type t ON t.oid = ct.typid
+			WHERE t.oid IN ('pg_catalog.float4'::regtype, 'pg_catalog.float8'::regtype)
+			ORDER BY 1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+
+		var columns []string
+		for rows.Next() {
+			var column string
+			if err := rows.Scan(&column); err != nil {
+				t.Fatal(err)
+			}
+			columns = append(columns, column)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return columns
+	}
+
+	// The guard must not pass vacuously before the migrations add columns.
+	var total int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = current_schema()`).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total == 0 {
+		t.Fatal("schema has no columns; the anti-float guard would pass vacuously")
+	}
+
+	if got := floating(); len(got) != 0 {
+		t.Fatalf("schema has floating-point columns: %v", got)
+	}
+
+	// Prove the guard fails for scalars, arrays, domains, composites and ranges.
+	if _, err := pool.Exec(ctx, `
+		CREATE DOMAIN rate_real AS REAL;
+		CREATE DOMAIN rate_real_alias AS rate_real;
+		CREATE DOMAIN rate_array AS REAL[];
+		CREATE TYPE rate_pair AS (base REAL, quote INTEGER);
+		CREATE TYPE rate_span AS RANGE (subtype = REAL);
+		CREATE TABLE floating_point_probe (
+			amount        DOUBLE PRECISION,
+			amounts       DOUBLE PRECISION[],
+			array_domain  rate_array,
+			composite     rate_pair,
+			direct_domain rate_real,
+			domain_arrays rate_real_alias[],
+			ratio         REAL,
+			ratios        REAL[],
+			span          rate_span,
+			spans         rate_span_multirange
+		);
+		DO $$
+		DECLARE s text := current_schema();
+		BEGIN
+			EXECUTE format('CREATE TYPE %I.float4 AS ENUM (''activo'')', s);
+			EXECUTE format('ALTER TABLE floating_point_probe ADD COLUMN choice %I.float4', s);
+			EXECUTE format('CREATE DOMAIN %I.d0 AS REAL', s);
+			FOR i IN 1..20 LOOP
+				EXECUTE format('CREATE DOMAIN %I.d%s AS %I.d%s', s, i, s, i-1);
+			END LOOP;
+			EXECUTE format('ALTER TABLE floating_point_probe ADD COLUMN deep_domain %I.d20', s);
+		END $$`); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"floating_point_probe.amount double precision",
+		"floating_point_probe.amounts double precision",
+		"floating_point_probe.array_domain real",
+		"floating_point_probe.composite real",
+		"floating_point_probe.deep_domain real",
+		"floating_point_probe.direct_domain real",
+		"floating_point_probe.domain_arrays real",
+		"floating_point_probe.ratio real",
+		"floating_point_probe.ratios real",
+		"floating_point_probe.span real",
+		"floating_point_probe.spans real",
+	}
+	if got := floating(); !slices.Equal(got, want) {
+		t.Fatalf("anti-float guard found %v, want %v", got, want)
+	}
+}
+
 func TestOrganizationAndAPIKeySchema(t *testing.T) {
 	pool := pgtest.Schema(t)
 	ctx := context.Background()
