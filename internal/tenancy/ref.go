@@ -236,10 +236,10 @@ func valuePIIKinds(value string) []PIIKind {
 // are masked exactly (not any IBAN-shaped window once a valid IBAN exists),
 // and phones are checked inside tokens and across up to six tokens.
 func hasPhoneOutsideIBAN(value string) bool {
+	value = strings.ToUpper(maskUUIDs(value))
 	if phoneFormatted(value) {
 		return true
 	}
-	value = maskUUIDs(value)
 	raw := strings.Fields(value)
 	phoneTokens := make([]string, len(raw))
 	ibanTokens := make([]string, len(raw))
@@ -265,17 +265,29 @@ func hasPhoneOutsideIBAN(value string) bool {
 	}
 	if !validFound {
 		// No valid account number: mask IBAN-shaped windows so their digit
-		// groups are not reported as phones.
+		// groups are not reported as phones, unless the window also contains
+		// a token that is itself a phone (invalid IBAN next to a phone).
 		for i := 0; i < len(ibanTokens); i++ {
 			for j := i + 1; j <= len(ibanTokens); j++ {
 				candidate := strings.Join(ibanTokens[i:j], "")
 				if len(candidate) > 34 {
 					break
 				}
-				if ibanShapeRe.MatchString(candidate) {
-					for k := i; k < j; k++ {
-						masked[k] = true
+				if !ibanShapeRe.MatchString(candidate) {
+					continue
+				}
+				hasPhoneToken := false
+				for k := i; k < j; k++ {
+					if intraTokenPhone(phoneTokens[k]) {
+						hasPhoneToken = true
+						break
 					}
+				}
+				if hasPhoneToken {
+					continue
+				}
+				for k := i; k < j; k++ {
+					masked[k] = true
 				}
 			}
 		}

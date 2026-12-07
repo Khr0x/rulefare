@@ -110,6 +110,8 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "iban and phone with words", value: "ES9121000418450200051332 y llamar al +52 55 1234 5678", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "iban and adjacent phone", value: "ES9121000418450200051332 5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "spaced iban after label", value: "pago:ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
+		{name: "lowercase spaced iban", value: "es91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
+		{name: "invalid iban next to phone", value: "ES00 2100 0418 4502 0005 1332 5551234567", want: []PIIKind{PIIPhone}},
 		{name: "uuid with numeric tail", value: "550e8400-e29b-41d4-a8ab-123456789012"},
 		{name: "uuid with numeric tail in text", value: "Referencia 550e8400-e29b-41d4-a8ab-123456789012"},
 		{name: "date is not a phone", value: "2026-12-07"},
