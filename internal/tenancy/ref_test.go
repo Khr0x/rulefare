@@ -1,0 +1,195 @@
+package tenancy
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestParseOpaqueRef(t *testing.T) {
+	valid := []string{
+		"cus_01H8XYZABCDEF",
+		"550e8400-e29b-41d4-a716-446655440000",
+		"booking:42",
+		"A",
+		strings.Repeat("a", maxOpaqueRefLength),
+	}
+	for _, raw := range valid {
+		ref, err := ParseOpaqueRef(raw)
+		if err != nil || string(ref) != raw {
+			t.Errorf("ParseOpaqueRef(%q) = %q, %v; want it accepted", raw, ref, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"cus 123",
+		"cus_123\n",
+		"ana@example.com",
+		"+52 55 1234 5678",
+		"5551234567",
+		"12345678Z",
+		"ES9121000418450200051332",
+		strings.Repeat("a", maxOpaqueRefLength+1),
+	}
+	for _, raw := range invalid {
+		ref, err := ParseOpaqueRef(raw)
+		if !errors.Is(err, ErrInvalidOpaqueRef) || ref != "" {
+			t.Errorf("ParseOpaqueRef(%q) = %q, %v; want ErrInvalidOpaqueRef", raw, ref, err)
+		}
+		if err != nil && strings.Contains(err.Error(), raw) && raw != "" {
+			t.Errorf("ParseOpaqueRef(%q) leaks the rejected value in %q", raw, err)
+		}
+	}
+}
+
+func TestDetectPIIByFieldAndValue(t *testing.T) {
+	metadata := map[string]string{
+		"contact_phone": "+52 55 1234 5678",
+		"customer_ref":  "cus_01H8XYZABCDEF",
+		"document":      "X1234567",
+		"email":         "ana+tag@example.com",
+		"iban":          "ES91 2100 0418 4502 0005 1332",
+		"national_id":   "12345678Z",
+		"note":          "sin datos",
+	}
+	want := []PIIFinding{
+		{Field: "contact_phone", Kind: PIIPhone},
+		{Field: "document", Kind: PIIDocument},
+		{Field: "email", Kind: PIIEmail},
+		{Field: "iban", Kind: PIIBankAccount},
+		{Field: "national_id", Kind: PIINationalID},
+	}
+	before := maps.Clone(metadata)
+	if got := DetectPII(metadata); !slices.Equal(got, want) {
+		t.Fatalf("DetectPII() = %v, want %v", got, want)
+	}
+	if !maps.Equal(metadata, before) {
+		t.Fatal("DetectPII mutated the metadata")
+	}
+	if got := DetectPII(nil); len(got) != 0 {
+		t.Fatalf("DetectPII(nil) = %v, want none", got)
+	}
+}
+
+func TestDetectPIIValueHeuristics(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  []PIIKind
+	}{
+		{name: "email", value: "ana@example.com", want: []PIIKind{PIIEmail}},
+		{name: "phone e164", value: "+52 55 1234 5678", want: []PIIKind{PIIPhone}},
+		{name: "phone formatted", value: "(555) 123-4567", want: []PIIKind{PIIPhone}},
+		{name: "phone plain", value: "5551234567", want: []PIIKind{PIIPhone}},
+		{name: "dni", value: "12345678Z", want: []PIIKind{PIINationalID}},
+		{name: "nie", value: "X1234567L", want: []PIIKind{PIINationalID}},
+		{name: "iban", value: "ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
+		{name: "date is not a phone", value: "2026-12-07"},
+		{name: "amount is not a phone", value: "1234567.89"},
+		{name: "opaque reference", value: "cus_01H8XYZABCDEF"},
+		{name: "invalid dni letter", value: "12345678A"},
+		{name: "invalid iban checksum", value: "ES00 2100 0418 4502 0005 1332"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := valuePIIKinds(tt.value)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("valuePIIKinds(%q) = %v, want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDetectPIIFieldNameOnly(t *testing.T) {
+	metadata := map[string]string{
+		"ana@example.com": "",
+		"5551234567":      "",
+	}
+	want := []PIIFinding{
+		{Field: "5551234567", Kind: PIIPhone},
+		{Field: "ana@example.com", Kind: PIIEmail},
+	}
+	if got := DetectPII(metadata); !slices.Equal(got, want) {
+		t.Fatalf("DetectPII() = %v, want %v", got, want)
+	}
+}
+
+func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	metadata := map[string]string{
+		"email":           "ana@example.com",
+		"contact_phone":   "+52 55 1234 5678",
+		"ana@example.com": "ana@example.com", // The field name is PII too.
+		"customer_ref":    "cus_01H8XYZABCDEF",
+	}
+	before := maps.Clone(metadata)
+
+	findings := WarnPII(logger, metadata)
+	if len(findings) != 3 {
+		t.Fatalf("WarnPII() = %v, want three findings", findings)
+	}
+	// Warning mode must not block or alter the caller's operation.
+	if !maps.Equal(metadata, before) {
+		t.Fatal("WarnPII mutated the metadata")
+	}
+	if _, ok := metadata["customer_ref"]; !ok {
+		t.Fatal("WarnPII removed a clean field")
+	}
+
+	raw := logs.String()
+	for _, secret := range []string{
+		"ana@example.com",
+		"+52 55 1234 5678",
+	} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("log contains the personal value %q: %s", secret, raw)
+		}
+	}
+
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	if len(lines) != len(findings) {
+		t.Fatalf("logged %d lines, want %d: %s", len(lines), len(findings), raw)
+	}
+	redacted := false
+	for _, line := range lines {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("log line is not JSON: %q", line)
+		}
+		if entry["msg"] != "pii_suspected" || entry["level"] != "WARN" {
+			t.Fatalf("unexpected log entry: %v", entry)
+		}
+		if entry["kind"] == "" {
+			t.Fatalf("log entry lacks kind: %v", entry)
+		}
+		if _, ok := entry["field_redacted"]; ok {
+			redacted = true
+			if _, ok := entry["field"]; ok {
+				t.Fatalf("redacted entry still logs a field: %v", entry)
+			}
+		}
+	}
+	if !redacted {
+		t.Fatal("a PII field name was logged without redaction")
+	}
+}
+
+func TestWarnPIICleanMetadataIsSilent(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	findings := WarnPII(logger, map[string]string{
+		"customer_ref": "cus_01H8XYZABCDEF",
+		"currency":     "MXN",
+		"amount":       "12.50",
+		"date":         "2026-12-07",
+	})
+	if len(findings) != 0 || logs.Len() != 0 {
+		t.Fatalf("clean metadata produced findings %v and logs %q", findings, logs.String())
+	}
+}

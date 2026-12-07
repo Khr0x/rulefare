@@ -1,0 +1,281 @@
+package tenancy
+
+import (
+	"errors"
+	"log/slog"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+// maxOpaqueRefLength bounds a customer reference so it stays a compact
+// identifier in requests and logs.
+const maxOpaqueRefLength = 128
+
+// OpaqueRef is a reference to a customer stored in another system. The core
+// never receives the customer's identity: a valid reference contains only
+// identifier characters and is rejected when it looks like personal data.
+type OpaqueRef string
+
+// ErrInvalidOpaqueRef reports a reference that is empty, malformed or looks
+// like personal data. The message never includes the rejected value.
+var ErrInvalidOpaqueRef = errors.New("invalid opaque reference")
+
+// ParseOpaqueRef validates raw as an opaque customer reference. The value is
+// not trimmed: surrounding whitespace is an error, not a silent change.
+func ParseOpaqueRef(raw string) (OpaqueRef, error) {
+	if len(raw) == 0 || len(raw) > maxOpaqueRefLength {
+		return "", ErrInvalidOpaqueRef
+	}
+	digits, allDigits := 0, true
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+			allDigits = false
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '-', c == '_', c == '.', c == ':':
+			allDigits = false
+		default:
+			return "", ErrInvalidOpaqueRef
+		}
+	}
+	// A long run of digits is a phone, document or account number, not an
+	// opaque reference. UUIDs and prefixed identifiers keep letters or
+	// separators and are accepted.
+	if allDigits && digits >= 7 {
+		return "", ErrInvalidOpaqueRef
+	}
+	if len(valuePIIKinds(raw)) > 0 {
+		return "", ErrInvalidOpaqueRef
+	}
+	return OpaqueRef(raw), nil
+}
+
+// PIIKind classifies a possible personal-data match without exposing it.
+type PIIKind string
+
+const (
+	PIIEmail       PIIKind = "email"
+	PIIPhone       PIIKind = "phone"
+	PIIBankAccount PIIKind = "iban"
+	PIINationalID  PIIKind = "national_id"
+	PIIDocument    PIIKind = "document"
+)
+
+// PIIFinding names the metadata field and the kind of possible personal data.
+// It deliberately carries no value: findings are safe to log and export.
+type PIIFinding struct {
+	Field string
+	Kind  PIIKind
+}
+
+var (
+	emailRe     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	dateRe      = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
+	numberRe    = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
+	dniRe       = regexp.MustCompile(`^(\d{8})([A-Z])$`)
+	nieRe       = regexp.MustCompile(`^([XYZ])(\d{7})([A-Z])$`)
+	ibanRe      = regexp.MustCompile(`\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b`)
+	ibanShapeRe = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
+	safeFieldRe = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
+)
+
+const dniLetters = "TRWAGMYFPDXBNJZSQVHLCKE"
+
+var sensitiveFields = map[string]PIIKind{
+	"email": PIIEmail, "mail": PIIEmail, "correo": PIIEmail,
+	"correoelectronico": PIIEmail, "contactemail": PIIEmail,
+	"phone": PIIPhone, "phonenumber": PIIPhone, "telephone": PIIPhone,
+	"telefono": PIIPhone, "tel": PIIPhone, "mobile": PIIPhone,
+	"mobilephone": PIIPhone, "cellphone": PIIPhone, "whatsapp": PIIPhone,
+	"iban": PIIBankAccount, "bankaccount": PIIBankAccount,
+	"document": PIIDocument, "documents": PIIDocument, "documento": PIIDocument,
+	"documentos": PIIDocument, "passport": PIIDocument, "pasaporte": PIIDocument,
+	"passportnumber": PIIDocument, "documentnumber": PIIDocument,
+	"documentid": PIIDocument, "docnumber": PIIDocument,
+	"dni": PIINationalID, "nie": PIINationalID, "ssn": PIINationalID,
+	"nationalid": PIINationalID, "nationalidnumber": PIINationalID,
+	"identification": PIIDocument, "identificationnumber": PIIDocument,
+	"taxid": PIIDocument, "idnumber": PIIDocument, "license": PIIDocument,
+}
+
+// DetectPII scans metadata fields and values for possible personal data. It
+// is a heuristic for warning mode: it never rejects the metadata and never
+// mutates it. Results are deduplicated and sorted for deterministic logs.
+func DetectPII(metadata map[string]string) []PIIFinding {
+	if len(metadata) == 0 {
+		return nil
+	}
+	fields := make([]string, 0, len(metadata))
+	for field := range metadata {
+		fields = append(fields, field)
+	}
+	sort.Strings(fields)
+
+	var findings []PIIFinding
+	seen := map[PIIFinding]bool{}
+	add := func(field string, kind PIIKind) {
+		finding := PIIFinding{Field: field, Kind: kind}
+		if !seen[finding] {
+			seen[finding] = true
+			findings = append(findings, finding)
+		}
+	}
+	for _, field := range fields {
+		// A field name can itself be personal data (for example an email
+		// used as a map key), so scan it even when the value is empty.
+		for _, kind := range valuePIIKinds(field) {
+			add(field, kind)
+		}
+		value := strings.TrimSpace(metadata[field])
+		if value == "" {
+			continue
+		}
+		if kind, ok := sensitiveFieldKind(field); ok {
+			add(field, kind)
+		}
+		for _, kind := range valuePIIKinds(value) {
+			add(field, kind)
+		}
+	}
+	sort.Slice(findings, func(i, j int) bool {
+		if findings[i].Field != findings[j].Field {
+			return findings[i].Field < findings[j].Field
+		}
+		return findings[i].Kind < findings[j].Kind
+	})
+	return findings
+}
+
+// WarnPII reports possible personal data in metadata in warning mode: it logs
+// one pii_suspected event per finding and returns them. It never returns an
+// error, never mutates metadata and never logs a value, so the caller's
+// operation continues. Field names are logged only when they are safe
+// identifiers; otherwise the log says field_redacted instead.
+func WarnPII(logger *slog.Logger, metadata map[string]string) []PIIFinding {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	findings := DetectPII(metadata)
+	for _, finding := range findings {
+		attrs := []any{"kind", string(finding.Kind)}
+		if safeFieldName(finding.Field) {
+			attrs = append(attrs, "field", finding.Field)
+		} else {
+			attrs = append(attrs, "field_redacted", true)
+		}
+		logger.Warn("pii_suspected", attrs...)
+	}
+	return findings
+}
+
+func sensitiveFieldKind(field string) (PIIKind, bool) {
+	var normalized strings.Builder
+	for _, r := range strings.ToLower(field) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			normalized.WriteRune(r)
+		}
+	}
+	kind, ok := sensitiveFields[normalized.String()]
+	return kind, ok
+}
+
+func valuePIIKinds(value string) []PIIKind {
+	var kinds []PIIKind
+	if emailRe.MatchString(value) {
+		kinds = append(kinds, PIIEmail)
+	}
+	if looksLikePhone(value) {
+		kinds = append(kinds, PIIPhone)
+	}
+	if containsValidIBAN(value) {
+		kinds = append(kinds, PIIBankAccount)
+	}
+	if looksLikeNationalID(value) {
+		kinds = append(kinds, PIINationalID)
+	}
+	return kinds
+}
+
+func looksLikePhone(value string) bool {
+	s := strings.TrimSpace(value)
+	if s == "" || dateRe.MatchString(s) || numberRe.MatchString(s) {
+		return false
+	}
+	digits, separators := 0, 0
+	for i, r := range s {
+		switch {
+		case unicode.IsDigit(r):
+			digits++
+		case r == '+' && i == 0:
+		case r == ' ' || r == '-' || r == '.' || r == '(' || r == ')':
+			separators++
+		default:
+			return false
+		}
+	}
+	if digits < 7 || digits > 15 {
+		return false
+	}
+	// A bare number with eight or fewer digits is more likely an ID or a
+	// date-like value than a phone; formatted numbers are accepted.
+	return digits >= 9 || separators > 0
+}
+
+func looksLikeNationalID(value string) bool {
+	s := strings.ToUpper(strings.TrimSpace(value))
+	if m := dniRe.FindStringSubmatch(s); m != nil {
+		number, err := strconv.Atoi(m[1])
+		if err == nil && m[2][0] == dniLetters[number%23] {
+			return true
+		}
+		return false
+	}
+	if m := nieRe.FindStringSubmatch(s); m != nil {
+		prefix := map[string]string{"X": "0", "Y": "1", "Z": "2"}[m[1]]
+		number, err := strconv.Atoi(prefix + m[2])
+		if err == nil && m[3][0] == dniLetters[number%23] {
+			return true
+		}
+	}
+	return false
+}
+
+func containsValidIBAN(value string) bool {
+	for _, candidate := range ibanRe.FindAllString(strings.ToUpper(value), -1) {
+		if validIBAN(candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func validIBAN(candidate string) bool {
+	s := strings.ReplaceAll(candidate, " ", "")
+	if len(s) < 15 || len(s) > 34 || !ibanShapeRe.MatchString(s) {
+		return false
+	}
+	rearranged := s[4:] + s[:4]
+	mod := 0
+	for _, c := range rearranged {
+		switch {
+		case c >= '0' && c <= '9':
+			mod = (mod*10 + int(c-'0')) % 97
+		default:
+			mod = (mod*100 + int(c-'A') + 10) % 97
+		}
+	}
+	return mod == 1
+}
+
+func safeFieldName(field string) bool {
+	return safeFieldRe.MatchString(field) &&
+		!emailRe.MatchString(field) &&
+		!looksLikePhone(field) &&
+		!containsValidIBAN(field) &&
+		!looksLikeNationalID(field)
+}
