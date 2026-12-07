@@ -3,7 +3,7 @@
 // arguments, never through fields or underlying types.
 package genericprobe
 
-// Marker is an empty generic type used by TestFloatGuardDetectsGenericTypeArguments.
+// Marker is an empty generic type used by the architecture test fixture.
 type Marker[T any] struct{}
 
 // RateMarker returns a Marker instantiated with float64.
