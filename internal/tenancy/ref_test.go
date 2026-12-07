@@ -37,6 +37,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"12345678Z",
 		"12345678-Z",
 		"documento_12345678Z",
+		"pedido42_5551234567",
 		"pedido42-5551234567",
 		"ES9121000418450200051332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
@@ -93,6 +94,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone plain", value: "5551234567", want: []PIIKind{PIIPhone}},
 		{name: "phone compact international", value: "+6903101", want: []PIIKind{PIIPhone}},
 		{name: "phone in a note", value: "Llamar al +52 55 1234 5678, gracias", want: []PIIKind{PIIPhone}},
+		{name: "phone with dots in a note", value: "Llamar al 555.123.4567", want: []PIIKind{PIIPhone}},
 		{name: "phone after letters", value: "pedido42-5551234567", want: []PIIKind{PIIPhone}},
 		{name: "dni", value: "12345678Z", want: []PIIKind{PIINationalID}},
 		{name: "dni with hyphen", value: "12345678-Z", want: []PIIKind{PIINationalID}},
@@ -106,8 +108,10 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "iban after dot", value: "pago.ES9121000418450200051332", want: []PIIKind{PIIBankAccount}},
 		{name: "iban and phone", value: "ES91 2100 0418 4502 0005 1332, llamar +52 55 1234 5678", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "iban and phone with words", value: "ES9121000418450200051332 y llamar al +52 55 1234 5678", want: []PIIKind{PIIBankAccount, PIIPhone}},
+		{name: "iban and adjacent phone", value: "ES9121000418450200051332 5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "spaced iban after label", value: "pago:ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
 		{name: "uuid with numeric tail", value: "550e8400-e29b-41d4-a8ab-123456789012"},
+		{name: "uuid with numeric tail in text", value: "Referencia 550e8400-e29b-41d4-a8ab-123456789012"},
 		{name: "date is not a phone", value: "2026-12-07"},
 		{name: "amount is not a phone", value: "1234567.89"},
 		{name: "opaque reference", value: "cus_01H8XYZABCDEF"},
@@ -129,11 +133,17 @@ func TestDetectPIIFieldNameOnly(t *testing.T) {
 		"5551234567":      "",
 	}
 	want := []PIIFinding{
-		{Field: "5551234567", Kind: PIIPhone},
-		{Field: "ana@example.com", Kind: PIIEmail},
+		{Kind: PIIEmail},
+		{Kind: PIIPhone},
 	}
 	if got := DetectPII(metadata); !slices.Equal(got, want) {
-		t.Fatalf("DetectPII() = %v, want %v", got, want)
+		t.Fatalf("DetectPII() = %v, want redacted fields %v", got, want)
+	}
+	findings := DetectPII(metadata)
+	for _, finding := range findings {
+		if finding.Field != "" {
+			t.Fatalf("PII field name leaked in finding: %v", finding)
+		}
 	}
 }
 
@@ -152,8 +162,8 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 	before := maps.Clone(metadata)
 
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 9 {
-		t.Fatalf("WarnPII() = %v, want nine findings", findings)
+	if len(findings) != 4 {
+		t.Fatalf("WarnPII() = %v, want four findings with redacted PII fields", findings)
 	}
 	// Warning mode must not block or alter the caller's operation.
 	if !maps.Equal(metadata, before) {
@@ -200,6 +210,20 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 	}
 	if !redacted {
 		t.Fatal("a PII field name was logged without redaction")
+	}
+}
+
+func TestDetectPIIAccentedFieldNames(t *testing.T) {
+	metadata := map[string]string{
+		"teléfono":           "+52 55 1234 5678",
+		"correo_electrónico": "ana@example.com",
+	}
+	want := []PIIFinding{
+		{Field: "correo_electrónico", Kind: PIIEmail},
+		{Field: "teléfono", Kind: PIIPhone},
+	}
+	if got := DetectPII(metadata); !slices.Equal(got, want) {
+		t.Fatalf("DetectPII() = %v, want %v", got, want)
 	}
 }
 

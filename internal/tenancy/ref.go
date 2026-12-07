@@ -73,22 +73,24 @@ const (
 )
 
 // PIIFinding names the metadata field and the kind of possible personal data.
-// It deliberately carries no value: findings are safe to log and export.
+// Field is empty when the original field name is itself PII; it is never
+// exported or logged in that case. Findings deliberately carry no value.
 type PIIFinding struct {
 	Field string
 	Kind  PIIKind
 }
 
 var (
-	emailRe     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	dateRe      = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
-	numberRe    = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
-	dniRe       = regexp.MustCompile(`\d{8}[ -]?[A-Z]`)
-	nieRe       = regexp.MustCompile(`[XYZ]\d{7}[ -]?[A-Z]`)
-	uuidRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	ibanScanRe  = regexp.MustCompile(`[A-Z]{2}\d{2}[A-Z0-9]{11,32}`)
-	ibanShapeRe = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
-	safeFieldRe = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
+	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	dateRe       = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
+	numberRe     = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
+	dniRe        = regexp.MustCompile(`\d{8}[ -]?[A-Z]`)
+	nieRe        = regexp.MustCompile(`[XYZ]\d{7}[ -]?[A-Z]`)
+	uuidRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	uuidSearchRe = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+	ibanScanRe   = regexp.MustCompile(`[A-Z]{2}\d{2}[A-Z0-9]{11,32}`)
+	ibanShapeRe  = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
+	safeFieldRe  = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
 )
 
 const dniLetters = "TRWAGMYFPDXBNJZSQVHLCKE"
@@ -126,7 +128,7 @@ func DetectPII(metadata map[string]string) []PIIFinding {
 	var findings []PIIFinding
 	seen := map[PIIFinding]bool{}
 	add := func(field string, kind PIIKind) {
-		finding := PIIFinding{Field: field, Kind: kind}
+		finding := PIIFinding{Field: publicField(field), Kind: kind}
 		if !seen[finding] {
 			seen[finding] = true
 			findings = append(findings, finding)
@@ -170,7 +172,7 @@ func WarnPII(logger *slog.Logger, metadata map[string]string) []PIIFinding {
 	findings := DetectPII(metadata)
 	for _, finding := range findings {
 		attrs := []any{"kind", string(finding.Kind)}
-		if safeFieldName(finding.Field) {
+		if finding.Field != "" {
 			attrs = append(attrs, "field", finding.Field)
 		} else {
 			attrs = append(attrs, "field_redacted", true)
@@ -180,9 +182,30 @@ func WarnPII(logger *slog.Logger, metadata map[string]string) []PIIFinding {
 	return findings
 }
 
+func publicField(field string) string {
+	if safeFieldName(field) {
+		return field
+	}
+	return ""
+}
+
 func sensitiveFieldKind(field string) (PIIKind, bool) {
 	var normalized strings.Builder
 	for _, r := range strings.ToLower(field) {
+		switch r {
+		case 'á', 'à', 'ä', 'â':
+			r = 'a'
+		case 'é', 'è', 'ë', 'ê':
+			r = 'e'
+		case 'í', 'ì', 'ï', 'î':
+			r = 'i'
+		case 'ó', 'ò', 'ö', 'ô':
+			r = 'o'
+		case 'ú', 'ù', 'ü', 'û':
+			r = 'u'
+		case 'ñ':
+			r = 'n'
+		}
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
 			normalized.WriteRune(r)
 		}
@@ -209,43 +232,66 @@ func valuePIIKinds(value string) []PIIKind {
 }
 
 // hasPhoneOutsideIBAN finds phone numbers in the value without mistaking the
-// digit groups of an IBAN for a phone. Tokens are normalized (punctuation and
-// labels such as pago:), IBAN token ranges are masked, and phones are checked
-// both inside a token and across up to six tokens.
+// digit groups of an IBAN for a phone. UUIDs are masked, IBAN token ranges
+// are masked exactly (not any IBAN-shaped window once a valid IBAN exists),
+// and phones are checked inside tokens and across up to six tokens.
 func hasPhoneOutsideIBAN(value string) bool {
-	if uuidRe.MatchString(strings.TrimSpace(value)) {
-		return false
-	}
 	if phoneFormatted(value) {
 		return true
 	}
-	tokens := normalizedIBANTokens(value)
-	masked := make([]bool, len(tokens))
-	for i := 0; i < len(tokens); i++ {
-		for j := i + 1; j <= len(tokens); j++ {
-			candidate := strings.Join(tokens[i:j], "")
+	value = maskUUIDs(value)
+	raw := strings.Fields(value)
+	phoneTokens := make([]string, len(raw))
+	ibanTokens := make([]string, len(raw))
+	for i, token := range raw {
+		phoneTokens[i] = strings.Trim(token, `()[]{}<>,;!?'"`)
+		ibanTokens[i] = stripIBANLabel(strings.Trim(token, `()[]{}<>,;:!?'"`))
+	}
+	masked := make([]bool, len(raw))
+	validFound := false
+	for i := 0; i < len(ibanTokens); i++ {
+		for j := i + 1; j <= len(ibanTokens); j++ {
+			candidate := strings.Join(ibanTokens[i:j], "")
 			if len(candidate) > 34 {
 				break
 			}
-			if validIBAN(candidate) || ibanShapeRe.MatchString(candidate) {
+			if validIBAN(candidate) {
 				for k := i; k < j; k++ {
 					masked[k] = true
+				}
+				validFound = true
+			}
+		}
+	}
+	if !validFound {
+		// No valid account number: mask IBAN-shaped windows so their digit
+		// groups are not reported as phones.
+		for i := 0; i < len(ibanTokens); i++ {
+			for j := i + 1; j <= len(ibanTokens); j++ {
+				candidate := strings.Join(ibanTokens[i:j], "")
+				if len(candidate) > 34 {
+					break
+				}
+				if ibanShapeRe.MatchString(candidate) {
+					for k := i; k < j; k++ {
+						masked[k] = true
+					}
 				}
 			}
 		}
 	}
-	for i := range tokens {
-		if masked[i] {
+	for i := range phoneTokens {
+		if masked[i] || phoneTokens[i] == "" {
 			continue
 		}
-		if intraTokenPhone(tokens[i]) {
+		if intraTokenPhone(phoneTokens[i]) {
 			return true
 		}
-		for j := i + 1; j <= len(tokens) && j-i <= 6; j++ {
-			if masked[j-1] {
+		for j := i + 1; j <= len(phoneTokens) && j-i <= 6; j++ {
+			if masked[j-1] || phoneTokens[j-1] == "" {
 				break
 			}
-			if phoneFormatted(strings.Join(tokens[i:j], " ")) {
+			if phoneFormatted(strings.Join(phoneTokens[i:j], " ")) {
 				return true
 			}
 		}
@@ -253,16 +299,26 @@ func hasPhoneOutsideIBAN(value string) bool {
 	return false
 }
 
+func maskUUIDs(value string) string {
+	return uuidSearchRe.ReplaceAllStringFunc(value, func(match string) string {
+		return strings.Repeat(" ", len(match))
+	})
+}
+
+func stripIBANLabel(token string) string {
+	for _, separator := range []string{":", "=", "."} {
+		if i := strings.LastIndex(token, separator); i >= 0 {
+			token = token[i+1:]
+		}
+	}
+	return token
+}
+
 func normalizedIBANTokens(value string) []string {
 	tokens := strings.Fields(strings.ToUpper(value))
 	kept := tokens[:0]
 	for _, token := range tokens {
-		token = strings.Trim(token, `()[]{}<>,;:.!?'"`)
-		for _, separator := range []string{":", "=", "."} {
-			if i := strings.LastIndex(token, separator); i >= 0 {
-				token = token[i+1:]
-			}
-		}
+		token = stripIBANLabel(strings.Trim(token, `()[]{}<>,;:.!?'"`))
 		if token != "" {
 			kept = append(kept, token)
 		}
@@ -294,7 +350,7 @@ func intraTokenPhone(token string) bool {
 }
 
 func isWordByte(b byte) bool {
-	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 func phoneByte(b byte) bool {
