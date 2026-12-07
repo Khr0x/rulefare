@@ -89,8 +89,10 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone formatted", value: "(555) 123-4567", want: []PIIKind{PIIPhone}},
 		{name: "phone plain", value: "5551234567", want: []PIIKind{PIIPhone}},
 		{name: "phone compact international", value: "+6903101", want: []PIIKind{PIIPhone}},
+		{name: "phone in a note", value: "Llamar al +52 55 1234 5678, gracias", want: []PIIKind{PIIPhone}},
 		{name: "dni", value: "12345678Z", want: []PIIKind{PIINationalID}},
 		{name: "dni with hyphen", value: "12345678-Z", want: []PIIKind{PIINationalID}},
+		{name: "dni in a note", value: "Documento (12345678 Z)", want: []PIIKind{PIINationalID}},
 		{name: "nie", value: "X1234567L", want: []PIIKind{PIINationalID}},
 		{name: "iban", value: "ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
 		{name: "iban followed by currency", value: "ES91 2100 0418 4502 0005 1332 EUR", want: []PIIKind{PIIBankAccount}},
@@ -132,13 +134,14 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 		"contact_phone":   "+52 55 1234 5678",
 		"ana@example.com": "ana@example.com", // The field name is PII too.
 		"12345678-Z":      "ana@example.com", // A DNI used as a key is PII.
+		"12345678-Z.":     "ana@example.com", // Trailing punctuation must not defeat redaction.
 		"customer_ref":    "cus_01H8XYZABCDEF",
 	}
 	before := maps.Clone(metadata)
 
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 5 {
-		t.Fatalf("WarnPII() = %v, want five findings", findings)
+	if len(findings) != 7 {
+		t.Fatalf("WarnPII() = %v, want seven findings", findings)
 	}
 	// Warning mode must not block or alter the caller's operation.
 	if !maps.Equal(metadata, before) {

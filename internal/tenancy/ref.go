@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // maxOpaqueRefLength bounds a customer reference so it stays a compact
@@ -77,8 +78,9 @@ var (
 	emailRe     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	dateRe      = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
 	numberRe    = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
-	dniRe       = regexp.MustCompile(`^(\d{8})[ -]?([A-Z])$`)
-	nieRe       = regexp.MustCompile(`^([XYZ])(\d{7})[ -]?([A-Z])$`)
+	dniRe       = regexp.MustCompile(`\b(\d{8})[ -]?([A-Z])\b`)
+	nieRe       = regexp.MustCompile(`\b([XYZ])(\d{7})[ -]?([A-Z])\b`)
+	phoneRe     = regexp.MustCompile(`\+?\d[\d\s().-]{4,}\d`)
 	ibanShapeRe = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
 	safeFieldRe = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
 )
@@ -188,11 +190,12 @@ func valuePIIKinds(value string) []PIIKind {
 	if emailRe.MatchString(value) {
 		kinds = append(kinds, PIIEmail)
 	}
-	if looksLikePhone(value) {
-		kinds = append(kinds, PIIPhone)
-	}
+	// A valid IBAN contains long digit runs that could look like a phone;
+	// report the account and skip the phone heuristic for that value.
 	if containsValidIBAN(value) {
 		kinds = append(kinds, PIIBankAccount)
+	} else if looksLikePhone(value) {
+		kinds = append(kinds, PIIPhone)
 	}
 	if looksLikeNationalID(value) {
 		kinds = append(kinds, PIINationalID)
@@ -201,6 +204,34 @@ func valuePIIKinds(value string) []PIIKind {
 }
 
 func looksLikePhone(value string) bool {
+	if phoneFormatted(value) {
+		return true
+	}
+	// Phones may be embedded in a note ("Llamar al +52 …, gracias"). Only
+	// accept candidates delimited by non-word characters so digit runs
+	// inside an IBAN or an opaque code are not mistaken for phones.
+	for _, location := range phoneRe.FindAllStringIndex(value, -1) {
+		start, end := location[0], location[1]
+		if start > 0 {
+			r, _ := utf8.DecodeLastRuneInString(value[:start])
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				continue
+			}
+		}
+		if end < len(value) {
+			r, _ := utf8.DecodeRuneInString(value[end:])
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				continue
+			}
+		}
+		if phoneFormatted(value[start:end]) {
+			return true
+		}
+	}
+	return false
+}
+
+func phoneFormatted(value string) bool {
 	s := strings.TrimSpace(value)
 	if s == "" || dateRe.MatchString(s) || numberRe.MatchString(s) {
 		return false
@@ -230,30 +261,37 @@ func looksLikePhone(value string) bool {
 
 func looksLikeNationalID(value string) bool {
 	s := strings.ToUpper(strings.TrimSpace(value))
-	if m := dniRe.FindStringSubmatch(s); m != nil {
-		number, err := strconv.Atoi(m[1])
-		if err == nil && m[2][0] == dniLetters[number%23] {
+	for _, match := range dniRe.FindAllStringSubmatch(s, -1) {
+		if nationalIDChecksum(match[1], match[2]) {
 			return true
 		}
-		return false
 	}
-	if m := nieRe.FindStringSubmatch(s); m != nil {
-		prefix := map[string]string{"X": "0", "Y": "1", "Z": "2"}[m[1]]
-		number, err := strconv.Atoi(prefix + m[2])
-		if err == nil && m[3][0] == dniLetters[number%23] {
+	for _, match := range nieRe.FindAllStringSubmatch(s, -1) {
+		prefix := map[string]string{"X": "0", "Y": "1", "Z": "2"}[match[1]]
+		if nationalIDChecksum(prefix+match[2], match[3]) {
 			return true
 		}
 	}
 	return false
 }
 
+func nationalIDChecksum(digits, letter string) bool {
+	number, err := strconv.Atoi(digits)
+	return err == nil && len(letter) == 1 && letter[0] == dniLetters[number%23]
+}
+
 func containsValidIBAN(value string) bool {
 	tokens := strings.Fields(strings.ToUpper(value))
-	for i := range tokens {
+	kept := tokens[:0]
+	for _, token := range tokens {
 		// Surrounding punctuation (parentheses, commas, trailing dots) is
 		// not part of the account number.
-		tokens[i] = strings.Trim(tokens[i], `()[]{}<>,;:.!?'"`)
+		token = strings.Trim(token, `()[]{}<>,;:.!?'"`)
+		if token != "" {
+			kept = append(kept, token)
+		}
 	}
+	tokens = kept
 	for i := 0; i < len(tokens); i++ {
 		for j := i + 1; j <= len(tokens); j++ {
 			candidate := strings.Join(tokens[i:j], "")
