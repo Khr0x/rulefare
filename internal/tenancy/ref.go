@@ -248,14 +248,12 @@ func looksLikeNationalID(value string) bool {
 }
 
 func containsValidIBAN(value string) bool {
-	upper := strings.ToUpper(value)
-	if validIBAN(strings.TrimSpace(upper)) {
-		return true
+	tokens := strings.Fields(strings.ToUpper(value))
+	for i := range tokens {
+		// Surrounding punctuation (parentheses, commas, trailing dots) is
+		// not part of the account number.
+		tokens[i] = strings.Trim(tokens[i], `()[]{}<>,;:.!?'"`)
 	}
-	// Values may carry surrounding words or a currency code. Try every
-	// consecutive run of whitespace-separated tokens so a valid IBAN is
-	// not lost because a greedy match absorbed the text after it.
-	tokens := strings.Fields(upper)
 	for i := 0; i < len(tokens); i++ {
 		for j := i + 1; j <= len(tokens); j++ {
 			candidate := strings.Join(tokens[i:j], "")

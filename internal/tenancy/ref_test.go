@@ -94,6 +94,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "nie", value: "X1234567L", want: []PIIKind{PIINationalID}},
 		{name: "iban", value: "ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
 		{name: "iban followed by currency", value: "ES91 2100 0418 4502 0005 1332 EUR", want: []PIIKind{PIIBankAccount}},
+		{name: "iban in parentheses", value: "Pago (ES91 2100 0418 4502 0005 1332) EUR", want: []PIIKind{PIIBankAccount}},
 		{name: "date is not a phone", value: "2026-12-07"},
 		{name: "amount is not a phone", value: "1234567.89"},
 		{name: "opaque reference", value: "cus_01H8XYZABCDEF"},
@@ -183,6 +184,27 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 	}
 	if !redacted {
 		t.Fatal("a PII field name was logged without redaction")
+	}
+}
+
+func TestWarnPIIRedactsPIIFieldNames(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	metadata := map[string]string{
+		"ES9121000418450200051332.": "ana@example.com",
+	}
+	findings := WarnPII(logger, metadata)
+	if len(findings) != 2 {
+		t.Fatalf("WarnPII() = %v, want IBAN and email findings", findings)
+	}
+	raw := logs.String()
+	for _, secret := range []string{"ES9121000418450200051332", "ana@example.com"} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("log contains %q: %s", secret, raw)
+		}
+	}
+	if !strings.Contains(raw, `"field_redacted":true`) {
+		t.Fatalf("PII field name was not redacted: %s", raw)
 	}
 }
 
