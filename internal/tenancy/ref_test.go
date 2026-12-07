@@ -34,6 +34,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"+52 55 1234 5678",
 		"5551234567",
 		"12345678Z",
+		"12345678-Z",
 		"ES9121000418450200051332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
 	}
@@ -87,9 +88,12 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone e164", value: "+52 55 1234 5678", want: []PIIKind{PIIPhone}},
 		{name: "phone formatted", value: "(555) 123-4567", want: []PIIKind{PIIPhone}},
 		{name: "phone plain", value: "5551234567", want: []PIIKind{PIIPhone}},
+		{name: "phone compact international", value: "+6903101", want: []PIIKind{PIIPhone}},
 		{name: "dni", value: "12345678Z", want: []PIIKind{PIINationalID}},
+		{name: "dni with hyphen", value: "12345678-Z", want: []PIIKind{PIINationalID}},
 		{name: "nie", value: "X1234567L", want: []PIIKind{PIINationalID}},
 		{name: "iban", value: "ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
+		{name: "iban followed by currency", value: "ES91 2100 0418 4502 0005 1332 EUR", want: []PIIKind{PIIBankAccount}},
 		{name: "date is not a phone", value: "2026-12-07"},
 		{name: "amount is not a phone", value: "1234567.89"},
 		{name: "opaque reference", value: "cus_01H8XYZABCDEF"},
@@ -126,13 +130,14 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 		"email":           "ana@example.com",
 		"contact_phone":   "+52 55 1234 5678",
 		"ana@example.com": "ana@example.com", // The field name is PII too.
+		"12345678-Z":      "ana@example.com", // A DNI used as a key is PII.
 		"customer_ref":    "cus_01H8XYZABCDEF",
 	}
 	before := maps.Clone(metadata)
 
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 3 {
-		t.Fatalf("WarnPII() = %v, want three findings", findings)
+	if len(findings) != 5 {
+		t.Fatalf("WarnPII() = %v, want five findings", findings)
 	}
 	// Warning mode must not block or alter the caller's operation.
 	if !maps.Equal(metadata, before) {
@@ -146,6 +151,7 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 	for _, secret := range []string{
 		"ana@example.com",
 		"+52 55 1234 5678",
+		"12345678-Z",
 	} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains the personal value %q: %s", secret, raw)

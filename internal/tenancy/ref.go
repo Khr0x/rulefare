@@ -77,9 +77,8 @@ var (
 	emailRe     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	dateRe      = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
 	numberRe    = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
-	dniRe       = regexp.MustCompile(`^(\d{8})([A-Z])$`)
-	nieRe       = regexp.MustCompile(`^([XYZ])(\d{7})([A-Z])$`)
-	ibanRe      = regexp.MustCompile(`\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b`)
+	dniRe       = regexp.MustCompile(`^(\d{8})[ -]?([A-Z])$`)
+	nieRe       = regexp.MustCompile(`^([XYZ])(\d{7})[ -]?([A-Z])$`)
 	ibanShapeRe = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
 	safeFieldRe = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
 )
@@ -206,14 +205,16 @@ func looksLikePhone(value string) bool {
 	if s == "" || dateRe.MatchString(s) || numberRe.MatchString(s) {
 		return false
 	}
-	digits, separators := 0, 0
+	digits := 0
+	formatted := false
 	for i, r := range s {
 		switch {
 		case unicode.IsDigit(r):
 			digits++
 		case r == '+' && i == 0:
+			formatted = true
 		case r == ' ' || r == '-' || r == '.' || r == '(' || r == ')':
-			separators++
+			formatted = true
 		default:
 			return false
 		}
@@ -222,8 +223,9 @@ func looksLikePhone(value string) bool {
 		return false
 	}
 	// A bare number with eight or fewer digits is more likely an ID or a
-	// date-like value than a phone; formatted numbers are accepted.
-	return digits >= 9 || separators > 0
+	// date-like value than a phone; a leading + or separators mark an
+	// international/formatted phone.
+	return digits >= 9 || formatted
 }
 
 func looksLikeNationalID(value string) bool {
@@ -246,9 +248,23 @@ func looksLikeNationalID(value string) bool {
 }
 
 func containsValidIBAN(value string) bool {
-	for _, candidate := range ibanRe.FindAllString(strings.ToUpper(value), -1) {
-		if validIBAN(candidate) {
-			return true
+	upper := strings.ToUpper(value)
+	if validIBAN(strings.TrimSpace(upper)) {
+		return true
+	}
+	// Values may carry surrounding words or a currency code. Try every
+	// consecutive run of whitespace-separated tokens so a valid IBAN is
+	// not lost because a greedy match absorbed the text after it.
+	tokens := strings.Fields(upper)
+	for i := 0; i < len(tokens); i++ {
+		for j := i + 1; j <= len(tokens); j++ {
+			candidate := strings.Join(tokens[i:j], "")
+			if len(candidate) > 34 {
+				break
+			}
+			if validIBAN(candidate) {
+				return true
+			}
 		}
 	}
 	return false
