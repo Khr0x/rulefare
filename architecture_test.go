@@ -212,7 +212,7 @@ func TestFloatGuardRespectsBuildConstraints(t *testing.T) {
 func TestFloatGuardChecksManyAndLegacyTags(t *testing.T) {
 	fsys := fstest.MapFS{
 		"internal/many/many.go": {
-			Data: []byte("//go:build t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9\n\npackage many\n\nvar nine float64\n"),
+			Data: []byte("//go:build t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8\n\npackage many\n\nvar eight float64\n"),
 		},
 		"internal/legacy/legacy.go": {
 			Data: []byte("// +build alpha\n// +build beta\n\npackage legacy\n\nvar old float64\n"),
@@ -478,6 +478,30 @@ func TestFloatGuardCgoHeaderMacroState(t *testing.T) {
 	want := []string{"internal/probe/cgo.go:32: float64"}
 	if !slices.Equal(found, want) {
 		t.Fatalf("float violations = %q, want exactly %q", found, want)
+	}
+}
+
+func TestFloatGuardCgoStructFields(t *testing.T) {
+	if os.Getenv("CGO_ENABLED") == "0" {
+		t.Skip("cgo disabled")
+	}
+	fsys := fstest.MapFS{
+		"internal/probe/probe.go": {Data: []byte("package probe\n")},
+		"internal/probe/cgo.go":   {Data: []byte("package probe\n\n/* struct rate { double amount; int x; };\nstruct price { double rates[2]; struct rate one; }; */\nimport \"C\"\n\nvar Rate = C.struct_rate{}\nvar Amount = Rate.amount\nvar Price = C.struct_price{}\nvar First = Price.rates[0]\nvar One = Price.one\n")},
+	}
+	found, err := floatViolations(fsys, "internal")
+	if err != nil {
+		t.Fatalf("cgo struct: %v", err)
+	}
+	want := []string{
+		"internal/probe/cgo.go:7: float64",
+		"internal/probe/cgo.go:8: float64",
+		"internal/probe/cgo.go:9: float64",
+		"internal/probe/cgo.go:10: float64",
+		"internal/probe/cgo.go:11: float64",
+	}
+	if !slices.Equal(found, want) {
+		t.Fatalf("float violations = %q, want %q", found, want)
 	}
 }
 
@@ -1481,45 +1505,20 @@ func buildVariants(ctxt build.Context, sources []buildSource) ([]build.Context, 
 			subset(set)
 		}
 	}
-	if len(posTags) <= 10 {
-		for mask := 0; mask < 1<<len(posTags); mask++ {
-			var set []string
-			for i, tag := range posTags {
-				if mask>>i&1 == 1 {
-					set = append(set, tag)
-				}
-			}
-			subset(set)
-		}
-	} else {
-		// Sliding windows of ten consecutive positive tags, all subsets of
-		// each, bounded by a global cap on contexts (generated in order, so
-		// earlier windows keep their coverage when tags are appended). If
-		// the cap truncates generation, coverage is reported incomplete
-		// instead of silently passing.
-		truncated := false
-		for start := 0; start+10 <= len(posTags); start++ {
-			window := posTags[start : start+10]
-			for mask := 0; mask < 1<<10; mask++ {
-				if len(variants) >= 2048 {
-					truncated = true
-					break
-				}
-				var set []string
-				for i, tag := range window {
-					if mask>>i&1 == 1 {
-						set = append(set, tag)
-					}
-				}
-				subset(set)
-			}
-			if truncated {
-				break
+	// The supported matrix is every subset of the positive tags, which is
+	// only generated for up to ten tags; beyond that the guard reports
+	// incomplete coverage instead of silently skipping combinations.
+	if len(posTags) > 10 {
+		return nil, fmt.Errorf("tag subset coverage incomplete: %d positive tags exceed the supported matrix of 10", len(posTags))
+	}
+	for mask := 0; mask < 1<<len(posTags); mask++ {
+		var set []string
+		for i, tag := range posTags {
+			if mask>>i&1 == 1 {
+				set = append(set, tag)
 			}
 		}
-		if truncated {
-			return nil, fmt.Errorf("tag subset coverage incomplete: %d positive tags exceed the supported matrix", len(posTags))
-		}
+		subset(set)
 	}
 	// Deduplicate only the subset-family contexts by file selection across
 	// the module (singletons, greedy completions and prefixes are kept in
@@ -2047,9 +2046,13 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 		}
 		return ""
 	}
+	// Declaration scans run on text with string/char literals blanked, so a
+	// signature mentioned inside a literal cannot invent a declaration.
+	declStringRe := regexp.MustCompile(`"([^"\\]|\\.)*"|'([^'\\]|\\.)*'`)
+	scanText := declStringRe.ReplaceAllString(preamble, `""`)
 	typedefRe := regexp.MustCompile(`\btypedef\s+(?:const\s+)?([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*;`)
 	for range 2 {
-		for _, match := range typedefRe.FindAllStringSubmatch(preamble, -1) {
+		for _, match := range typedefRe.FindAllStringSubmatch(scanText, -1) {
 			if resolved := resolve(match[1]); resolved != "" {
 				aliases[match[2]] = resolved
 			}
@@ -2057,7 +2060,7 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 	}
 	funcRe := regexp.MustCompile(`\b([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*\(`)
 	declared := map[string]bool{}
-	for _, match := range funcRe.FindAllStringSubmatch(preamble, -1) {
+	for _, match := range funcRe.FindAllStringSubmatch(scanText, -1) {
 		// Calls inside preamble bodies (return foo(...)) are not declarations.
 		switch match[1] {
 		case "return", "if", "while", "for", "switch", "sizeof", "case", "else", "do":
@@ -2069,57 +2072,107 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 		}
 	}
 	varRe := regexp.MustCompile(`\b([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*(?:=|;)`)
-	for _, match := range varRe.FindAllStringSubmatch(preamble, -1) {
+	for _, match := range varRe.FindAllStringSubmatch(scanText, -1) {
 		declared[match[2]] = true
 		if resolved := resolve(match[1]); resolved != "" {
 			cFloat[match[2]] = resolved
 		}
 	}
-	// Struct and union declarations from the preamble keep their fields:
-	// a Go composite literal of the synthetic struct type reports the
-	// effective field types instead of erasing the whole literal to 0.
+	// Struct and union declarations from the preamble keep their fields,
+	// including nested structs and array declarators: a Go composite
+	// literal of the synthetic struct type reports the effective field
+	// types instead of erasing the whole literal to 0.
 	type cField struct{ name, goType string }
-	cStructs := map[string][]cField{}
+	type rawField struct {
+		tokens  []string
+		pointer bool
+		dim     string
+	}
+	rawStructs := map[string][]rawField{}
 	structRe := regexp.MustCompile(`(?s)\b(?:struct|union)\s+([A-Za-z_]\w*)\s*\{([^}]*)\}`)
-	for _, match := range structRe.FindAllStringSubmatch(preamble, -1) {
-		var fields []cField
+	arrayDeclRe := regexp.MustCompile(`\[\s*([^\]]*)\]`)
+	for _, match := range structRe.FindAllStringSubmatch(scanText, -1) {
+		var raw []rawField
 		for _, decl := range strings.Split(match[2], ";") {
 			decl = strings.TrimSpace(decl)
 			if decl == "" {
 				continue
 			}
-			pointer := strings.Contains(decl, "*")
-			tokens := strings.FieldsFunc(strings.ReplaceAll(decl, "*", " "), func(r rune) bool {
-				return r == ' ' || r == '\t' || r == '[' || r == ':'
+			dim := ""
+			if m := arrayDeclRe.FindStringSubmatch(decl); m != nil {
+				dim = strings.TrimSpace(m[1])
+			}
+			tokens := strings.FieldsFunc(arrayDeclRe.ReplaceAllString(strings.ReplaceAll(decl, "*", " "), " "), func(r rune) bool {
+				return r == ' ' || r == '\t' || r == ':'
 			})
 			if len(tokens) < 2 {
 				continue
 			}
+			raw = append(raw, rawField{tokens: tokens, pointer: strings.Contains(decl, "*"), dim: dim})
+		}
+		if len(raw) > 0 {
+			rawStructs[match[1]] = raw
+		}
+	}
+	synthFieldsText := func(fields []cField) string {
+		parts := make([]string, len(fields))
+		for i, f := range fields {
+			parts[i] = f.name + " " + f.goType
+		}
+		return "struct{" + strings.Join(parts, "; ") + "}"
+	}
+	var resolveStruct func(name string, seen map[string]bool) ([]cField, bool)
+	resolveStruct = func(name string, seen map[string]bool) ([]cField, bool) {
+		raw, ok := rawStructs[name]
+		if !ok || seen[name] {
+			return nil, false
+		}
+		seen[name] = true
+		defer delete(seen, name)
+		var fields []cField
+		for _, rf := range raw {
+			tokens := rf.tokens
 			goType := "int64"
-			for _, tok := range tokens[:len(tokens)-1] {
-				if resolved := resolve(tok); resolved != "" {
-					goType = resolved
+			nested := false
+			if len(tokens) >= 3 && (tokens[0] == "struct" || tokens[0] == "union") {
+				if inner, ok := resolveStruct(tokens[1], seen); ok {
+					goType = synthFieldsText(inner)
+					nested = true
+				}
+			}
+			if !nested {
+				for _, tok := range tokens[:len(tokens)-1] {
+					if resolved := resolve(tok); resolved != "" {
+						goType = resolved
+						break
+					}
+					switch tok {
+					case "double":
+						goType = "float64"
+					case "float":
+						goType = "float32"
+					case "char":
+						goType = "byte"
+					default:
+						continue
+					}
 					break
 				}
-				switch tok {
-				case "double":
-					goType = "float64"
-				case "float":
-					goType = "float32"
-				case "char":
-					goType = "byte"
-				default:
-					continue
-				}
-				break
 			}
-			if pointer {
+			if rf.pointer {
 				goType = "*" + goType
+			}
+			if rf.dim != "" {
+				goType = "[" + rf.dim + "]" + goType
 			}
 			fields = append(fields, cField{name: tokens[len(tokens)-1], goType: goType})
 		}
-		if len(fields) > 0 {
-			cStructs[match[1]] = fields
+		return fields, true
+	}
+	cStructs := map[string][]cField{}
+	for name := range rawStructs {
+		if fields, ok := resolveStruct(name, map[string]bool{}); ok {
+			cStructs[name] = fields
 		}
 	}
 	structTypeText := func(selName string) string {
@@ -2180,7 +2233,7 @@ func stripCgo(src []byte, sourceDir string, readHeader func(fromDir, name string
 		}
 		return s
 	}
-	for range 3 {
+	for range len(defOrder) + 1 {
 		for _, name := range defOrder {
 			body, ok := defs[name]
 			if !ok {
@@ -2884,6 +2937,19 @@ func (p *hashIfParser) parsePrimary() int {
 		p.ok = false
 		return 0
 	}
+	// A macro identifier expands textually (as the preprocessor does): its
+	// replacement tokens are spliced into the stream so surrounding
+	// operators keep their precedence (`3*N` with N=`1+2` is `3*1+2`).
+	if body, ok := p.bodies[token]; ok {
+		if p.depth >= 64 {
+			p.ok = false
+			return 0
+		}
+		p.depth++
+		expanded := tokenizeHashIf(body)
+		p.tokens = append(p.tokens[:p.pos], append(expanded, p.tokens[p.pos+1:]...)...)
+		return p.parsePrimary()
+	}
 	p.pos++
 	if token[0] >= '0' && token[0] <= '9' {
 		value, err := strconv.ParseInt(token, 0, 64)
@@ -2893,15 +2959,7 @@ func (p *hashIfParser) parsePrimary() int {
 		}
 		return int(value)
 	}
-	// An identifier expands through its macro body (late binding, as the
-	// preprocessor does), falling back to the recorded integer value.
-	if body, ok := p.bodies[token]; ok && p.depth < 16 {
-		sub := &hashIfParser{tokens: tokenizeHashIf(body), ok: true, vars: p.vars, bodies: p.bodies, depth: p.depth + 1}
-		value := sub.parseOr()
-		if sub.ok && sub.pos == len(sub.tokens) {
-			return value
-		}
-	}
+	// An identifier without a macro body resolves through recorded values.
 	return p.vars[token]
 }
 
