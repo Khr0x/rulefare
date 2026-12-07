@@ -15,6 +15,7 @@ func TestParseOpaqueRef(t *testing.T) {
 	valid := []string{
 		"cus_01H8XYZABCDEF",
 		"550e8400-e29b-41d4-a716-446655440000",
+		"550e8400-e29b-41d4-a8ab-123456789012",
 		"booking:42",
 		"A",
 		strings.Repeat("a", maxOpaqueRefLength),
@@ -35,6 +36,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"5551234567",
 		"12345678Z",
 		"12345678-Z",
+		"documento_12345678Z",
 		"ES9121000418450200051332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
 	}
@@ -93,10 +95,15 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "dni", value: "12345678Z", want: []PIIKind{PIINationalID}},
 		{name: "dni with hyphen", value: "12345678-Z", want: []PIIKind{PIINationalID}},
 		{name: "dni in a note", value: "Documento (12345678 Z)", want: []PIIKind{PIINationalID}},
+		{name: "dni after underscore", value: "documento_12345678Z", want: []PIIKind{PIINationalID}},
 		{name: "nie", value: "X1234567L", want: []PIIKind{PIINationalID}},
 		{name: "iban", value: "ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
 		{name: "iban followed by currency", value: "ES91 2100 0418 4502 0005 1332 EUR", want: []PIIKind{PIIBankAccount}},
 		{name: "iban in parentheses", value: "Pago (ES91 2100 0418 4502 0005 1332) EUR", want: []PIIKind{PIIBankAccount}},
+		{name: "iban after colon", value: "pago:ES9121000418450200051332", want: []PIIKind{PIIBankAccount}},
+		{name: "iban after dot", value: "pago.ES9121000418450200051332", want: []PIIKind{PIIBankAccount}},
+		{name: "iban and phone", value: "ES91 2100 0418 4502 0005 1332, llamar +52 55 1234 5678", want: []PIIKind{PIIBankAccount, PIIPhone}},
+		{name: "uuid with numeric tail", value: "550e8400-e29b-41d4-a8ab-123456789012"},
 		{name: "date is not a phone", value: "2026-12-07"},
 		{name: "amount is not a phone", value: "1234567.89"},
 		{name: "opaque reference", value: "cus_01H8XYZABCDEF"},
@@ -130,18 +137,19 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	metadata := map[string]string{
-		"email":           "ana@example.com",
-		"contact_phone":   "+52 55 1234 5678",
-		"ana@example.com": "ana@example.com", // The field name is PII too.
-		"12345678-Z":      "ana@example.com", // A DNI used as a key is PII.
-		"12345678-Z.":     "ana@example.com", // Trailing punctuation must not defeat redaction.
-		"customer_ref":    "cus_01H8XYZABCDEF",
+		"email":               "ana@example.com",
+		"contact_phone":       "+52 55 1234 5678",
+		"ana@example.com":     "ana@example.com", // The field name is PII too.
+		"12345678-Z":          "ana@example.com", // A DNI used as a key is PII.
+		"12345678-Z.":         "ana@example.com", // Trailing punctuation must not defeat redaction.
+		"documento_12345678Z": "ana@example.com", // Underscore-embedded DNI is PII too.
+		"customer_ref":        "cus_01H8XYZABCDEF",
 	}
 	before := maps.Clone(metadata)
 
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 7 {
-		t.Fatalf("WarnPII() = %v, want seven findings", findings)
+	if len(findings) != 9 {
+		t.Fatalf("WarnPII() = %v, want nine findings", findings)
 	}
 	// Warning mode must not block or alter the caller's operation.
 	if !maps.Equal(metadata, before) {
@@ -156,6 +164,7 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 		"ana@example.com",
 		"+52 55 1234 5678",
 		"12345678-Z",
+		"documento_12345678Z",
 	} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains the personal value %q: %s", secret, raw)

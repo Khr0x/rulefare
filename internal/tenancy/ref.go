@@ -44,6 +44,11 @@ func ParseOpaqueRef(raw string) (OpaqueRef, error) {
 			return "", ErrInvalidOpaqueRef
 		}
 	}
+	// A UUID is a canonical opaque reference even when one of its groups is
+	// a long run of digits.
+	if uuidRe.MatchString(raw) {
+		return OpaqueRef(raw), nil
+	}
 	// A long run of digits is a phone, document or account number, not an
 	// opaque reference. UUIDs and prefixed identifiers keep letters or
 	// separators and are accepted.
@@ -78,9 +83,11 @@ var (
 	emailRe     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	dateRe      = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
 	numberRe    = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
-	dniRe       = regexp.MustCompile(`\b(\d{8})[ -]?([A-Z])\b`)
-	nieRe       = regexp.MustCompile(`\b([XYZ])(\d{7})[ -]?([A-Z])\b`)
+	dniRe       = regexp.MustCompile(`\d{8}[ -]?[A-Z]`)
+	nieRe       = regexp.MustCompile(`[XYZ]\d{7}[ -]?[A-Z]`)
 	phoneRe     = regexp.MustCompile(`\+?\d[\d\s().-]{4,}\d`)
+	uuidRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	ibanScanRe  = regexp.MustCompile(`[A-Z]{2}\d{2}[A-Z0-9]{11,32}`)
 	ibanShapeRe = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
 	safeFieldRe = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
 )
@@ -190,12 +197,21 @@ func valuePIIKinds(value string) []PIIKind {
 	if emailRe.MatchString(value) {
 		kinds = append(kinds, PIIEmail)
 	}
-	// A valid IBAN contains long digit runs that could look like a phone;
-	// report the account and skip the phone heuristic for that value.
 	if containsValidIBAN(value) {
 		kinds = append(kinds, PIIBankAccount)
-	} else if looksLikePhone(value) {
-		kinds = append(kinds, PIIPhone)
+	}
+	// Check phone numbers per segment, skipping a segment that is an IBAN
+	// so its digit groups are not mistaken for a phone.
+	for _, segment := range strings.FieldsFunc(value, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n'
+	}) {
+		if containsValidIBAN(segment) {
+			continue
+		}
+		if looksLikePhone(segment) {
+			kinds = append(kinds, PIIPhone)
+			break
+		}
 	}
 	if looksLikeNationalID(value) {
 		kinds = append(kinds, PIINationalID)
@@ -204,6 +220,9 @@ func valuePIIKinds(value string) []PIIKind {
 }
 
 func looksLikePhone(value string) bool {
+	if uuidRe.MatchString(strings.TrimSpace(value)) {
+		return false
+	}
 	if phoneFormatted(value) {
 		return true
 	}
@@ -260,19 +279,45 @@ func phoneFormatted(value string) bool {
 }
 
 func looksLikeNationalID(value string) bool {
-	s := strings.ToUpper(strings.TrimSpace(value))
-	for _, match := range dniRe.FindAllStringSubmatch(s, -1) {
-		if nationalIDChecksum(match[1], match[2]) {
+	s := strings.ToUpper(value)
+	for _, loc := range dniRe.FindAllStringIndex(s, -1) {
+		if !idBoundary(s, loc[0], loc[1]) {
+			continue
+		}
+		match := s[loc[0]:loc[1]]
+		if nationalIDChecksum(match[:8], match[len(match)-1:]) {
 			return true
 		}
 	}
-	for _, match := range nieRe.FindAllStringSubmatch(s, -1) {
-		prefix := map[string]string{"X": "0", "Y": "1", "Z": "2"}[match[1]]
-		if nationalIDChecksum(prefix+match[2], match[3]) {
+	for _, loc := range nieRe.FindAllStringIndex(s, -1) {
+		if !idBoundary(s, loc[0], loc[1]) {
+			continue
+		}
+		match := s[loc[0]:loc[1]]
+		prefix := map[string]string{"X": "0", "Y": "1", "Z": "2"}[match[:1]]
+		if nationalIDChecksum(prefix+match[1:8], match[len(match)-1:]) {
 			return true
 		}
 	}
 	return false
+}
+
+// idBoundary reports that a match starts and ends on a non-alphanumeric
+// character. Underscore is a delimiter, so documento_12345678Z is detected.
+func idBoundary(s string, start, end int) bool {
+	if start > 0 {
+		r, _ := utf8.DecodeLastRuneInString(s[:start])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
+	}
+	if end < len(s) {
+		r, _ := utf8.DecodeRuneInString(s[end:])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func nationalIDChecksum(digits, letter string) bool {
@@ -281,11 +326,29 @@ func nationalIDChecksum(digits, letter string) bool {
 }
 
 func containsValidIBAN(value string) bool {
-	tokens := strings.Fields(strings.ToUpper(value))
+	upper := strings.ToUpper(value)
+	// Punctuation-delimited IBAN such as pago:ES91… or pago.ES91….
+	for _, loc := range ibanScanRe.FindAllStringIndex(upper, -1) {
+		if loc[0] > 0 {
+			r, _ := utf8.DecodeLastRuneInString(upper[:loc[0]])
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				continue // Part of a longer word, not an IBAN boundary.
+			}
+		}
+		candidate := upper[loc[0]:loc[1]]
+		// A greedy match may absorb trailing letters (for example a currency
+		// code without a space); test valid prefixes.
+		for end := len(candidate); end >= 15; end-- {
+			if validIBAN(candidate[:end]) {
+				return true
+			}
+		}
+	}
+	// Whitespace-separated IBAN: try every consecutive token window after
+	// trimming surrounding punctuation and dropping empty tokens.
+	tokens := strings.Fields(upper)
 	kept := tokens[:0]
 	for _, token := range tokens {
-		// Surrounding punctuation (parentheses, commas, trailing dots) is
-		// not part of the account number.
 		token = strings.Trim(token, `()[]{}<>,;:.!?'"`)
 		if token != "" {
 			kept = append(kept, token)
