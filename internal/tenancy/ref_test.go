@@ -156,6 +156,8 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with label and unicode digits", value: "tel.٢٢١٢٣٤٥٦nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with unicode digits after label", value: "contacto_interno_٢٢١٢٣٤٥٦", want: []PIIKind{PIIPhone}},
 		{name: "phone with unicode digits in a note", value: "Llamar al ٢٢١٢٣٤٥٦ hoy", want: []PIIKind{PIIPhone}},
+		{name: "phone with unicode x extension", value: "Llamar al ٢٢١٢٣٤٥٦x١٢٣ hoy", want: []PIIKind{PIIPhone}},
+		{name: "phone with unicode ext extension", value: "٢٢١٢٣٤٥٦ext١٢٣", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension and multiple trailing dots", value: "22123456x123...", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension, dots and currency", value: "22123456x123...MXN", want: []PIIKind{PIIPhone}},
 		{name: "phone before labeled extension", value: "contacto_22123456:ext123", want: []PIIKind{PIIPhone}},
@@ -179,6 +181,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone before dotted iban with prefix", value: "Tel:+690 3101.ES9121000418450200051332", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "phone before dotted iban", value: "5551234567.ES9121000418450200051332", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and dotted phone", value: "ES91 2100 0418 4502 0005 1332.5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
+		{name: "grouped iban and twelve digit dotted phone", value: "ES91 2100 0418 4502 0005 1332.525512345678", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and colon phone", value: "ES91 2100 0418 4502 0005 1332:5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and labeled grouped phone", value: "ES91 2100 0418 4502 0005 1332:+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and dotted grouped phone", value: "ES91 2100 0418 4502 0005 1332.+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
@@ -203,6 +206,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "long separator run", value: strings.Repeat("1-", 2000)},
 		{name: "long dotted numeric run", value: strings.Repeat("1.", 2000)},
 		{name: "long alphabetic suffix run", value: "A" + strings.Repeat("-AA", 2000)},
+		{name: "unicode phone with long separator run", value: "contacto_interno_٢٢١٢" + strings.Repeat("-", 50) + "٣٤٥٦", want: []PIIKind{PIIPhone}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := valuePIIKinds(tt.value)

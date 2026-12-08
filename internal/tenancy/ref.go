@@ -368,6 +368,10 @@ func splitPhoneParts(token string) []string {
 			sep = r == '+' || unicode.IsLetter(r)
 			if unicode.IsDigit(r) {
 				sep = letters && digits >= 8
+				if !sep && digits > 0 {
+					suffixDigits, suffixDot := phoneDigitRun(token[i+1:])
+					sep = !suffixDot && suffixDigits >= 8 && suffixDigits <= 15
+				}
 			}
 		}
 		if sep {
@@ -386,6 +390,25 @@ func splitPhoneParts(token string) []string {
 		parts = append(parts, token[start:])
 	}
 	return parts
+}
+
+// phoneDigitRun counts digits in a phone-formatted run and reports whether it
+// contains an internal dot.
+func phoneDigitRun(s string) (digits int, dot bool) {
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if !phoneRune(r) {
+			break
+		}
+		if unicode.IsDigit(r) {
+			digits++
+		}
+		if r == '.' {
+			dot = true
+		}
+		s = s[size:]
+	}
+	return digits, dot
 }
 
 func phoneToken(token string) string {
@@ -408,7 +431,11 @@ func phoneToken(token string) string {
 // another label follows the digits.
 func trimExtSuffix(token string) string {
 	i := strings.LastIndex(token, "EXT")
-	if i <= 0 || i+3 >= len(token) || token[i+3] < '0' || token[i+3] > '9' {
+	if i <= 0 || i+3 >= len(token) {
+		return token
+	}
+	next, _ := utf8.DecodeRuneInString(token[i+3:])
+	if !unicode.IsDigit(next) {
 		return token
 	}
 	return token[:i]
@@ -427,14 +454,15 @@ func trimIBANDotSuffix(token string) string {
 // trimXExtension removes a trailing extension written as x123, so
 // 22123456x123 is still recognized as an eight-digit local phone.
 func trimXExtension(token string) string {
-	for i := 1; i+1 < len(token); i++ {
-		if token[i] != 'X' {
+	for i, r := range token {
+		if r != 'X' || i == 0 {
 			continue
 		}
-		if token[i-1] < '0' || token[i-1] > '9' || token[i+1] < '0' || token[i+1] > '9' {
-			continue
+		prev, _ := utf8.DecodeLastRuneInString(token[:i])
+		next, _ := utf8.DecodeRuneInString(token[i+1:])
+		if unicode.IsDigit(prev) && unicode.IsDigit(next) {
+			return token[:i]
 		}
-		return token[:i]
 	}
 	return token
 }
@@ -581,6 +609,7 @@ func intraTokenPhone(token string) bool {
 		}
 		end := start
 		digits := 0
+		runes := 0
 		for end < len(token) {
 			r2, runeSize := utf8.DecodeRuneInString(token[end:])
 			if !phoneRune(r2) {
@@ -590,10 +619,11 @@ func intraTokenPhone(token string) bool {
 				digits++
 			}
 			end += runeSize
+			runes++
 		}
 		// A formatted run with too many digits is one overlong number, not
 		// several phones starting at each separator.
-		if digits > 15 || end-start > maxPhoneScanLength {
+		if digits > 15 || runes > maxPhoneScanLength {
 			start = end
 			continue
 		}
