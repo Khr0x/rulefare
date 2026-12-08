@@ -54,6 +54,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"22123456x123:ext",
 		"22123456x123.ext123",
 		"22123456x123ext123",
+		"tel.22123456.12",
 		"contacto_22123456:ext123",
 		"ES9121000418450200051332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
@@ -133,6 +134,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with x extension before dotted label", value: "22123456x123.ext123", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension and glued label", value: "22123456x123ext123", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension and dotted accented label", value: "22123456x123.éxt123", want: []PIIKind{PIIPhone}},
+		{name: "phone with dotted numeric extension", value: "tel.22123456.12", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension and multiple trailing dots", value: "22123456x123...", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension, dots and currency", value: "22123456x123...MXN", want: []PIIKind{PIIPhone}},
 		{name: "phone before labeled extension", value: "contacto_22123456:ext123", want: []PIIKind{PIIPhone}},
@@ -170,6 +172,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "uuid glued to numbers", value: "123456789550e8400-e29b-41d4-a716-446655440000987654321"},
 		{name: "date is not a phone", value: "2026-12-07"},
 		{name: "amount is not a phone", value: "1234567.89"},
+		{name: "large amount without label", value: "12345678.90"},
 		{name: "opaque reference", value: "cus_01H8XYZABCDEF"},
 		{name: "invalid dni letter", value: "12345678A"},
 		{name: "invalid iban checksum", value: "ES00 2100 0418 4502 0005 1332"},
@@ -338,14 +341,15 @@ func TestWarnPIIRedactsPhoneFieldNames(t *testing.T) {
 		"22123456x123.ext123":      "ana@example.com",
 		"22123456x123ext123":       "ana@example.com",
 		"22123456x123.éxt123":      "ana@example.com",
+		"tel.22123456.12":          "ana@example.com",
 		"contacto_22123456:ext123": "ana@example.com",
 	}
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 26 {
+	if len(findings) != 28 {
 		t.Fatalf("WarnPII() = %v, want phone and email findings for every key", findings)
 	}
 	raw := logs.String()
-	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "22123456x123", "22123456x123.", "22123456x123...", "22123456x123...MXN", "22123456x123.-", "22123456x123-MXN", "22123456x123,-", "22123456x123.ext123", "22123456x123ext123", "22123456x123.éxt123", "contacto_22123456:ext123", "ana@example.com"} {
+	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "22123456x123", "22123456x123.", "22123456x123...", "22123456x123...MXN", "22123456x123.-", "22123456x123-MXN", "22123456x123,-", "22123456x123.ext123", "22123456x123ext123", "22123456x123.éxt123", "tel.22123456.12", "contacto_22123456:ext123", "ana@example.com"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains %q: %s", secret, raw)
 		}

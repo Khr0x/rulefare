@@ -352,6 +352,9 @@ func splitPhoneParts(token string) []string {
 		if c == '.' && i+1 < len(token) {
 			r, _ := utf8.DecodeRuneInString(token[i+1:])
 			sep = r == '+' || unicode.IsLetter(r)
+			if unicode.IsDigit(r) {
+				sep = hasLabelAndPhone(token[start:i])
+			}
 		}
 		if sep {
 			if i > start {
@@ -364,6 +367,23 @@ func splitPhoneParts(token string) []string {
 		parts = append(parts, token[start:])
 	}
 	return parts
+}
+
+// hasLabelAndPhone reports a prefix with a label and at least eight digits,
+// so tel.22123456.12 splits its numeric extension but a large amount
+// (12345678.90) keeps its decimal part.
+func hasLabelAndPhone(prefix string) bool {
+	letters := false
+	digits := 0
+	for _, r := range prefix {
+		switch {
+		case unicode.IsLetter(r):
+			letters = true
+		case unicode.IsDigit(r):
+			digits++
+		}
+	}
+	return letters && digits >= 8
 }
 
 func phoneToken(token string) string {
