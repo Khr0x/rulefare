@@ -342,13 +342,17 @@ func hasPhoneOutsideIBAN(value string) bool {
 	}
 	for i, token := range raw {
 		trimmed := strings.Trim(token, `()[]{}<>,;:!?'".`)
+		prefixMaskable := true
+		if sep := strings.LastIndexAny(trimmed, ":=.-_"); sep > 0 {
+			prefixMaskable = !strings.ContainsAny(trimmed[:sep], "0123456789")
+		}
 		for _, part := range splitIBANTokens(trimmed) {
 			if part == "" {
 				continue
 			}
 			ibanTokens = append(ibanTokens, part)
 			ibanIndexes = append(ibanIndexes, i)
-			if !maskableIBANToken(trimmed, part) {
+			if part != trimmed && !prefixMaskable {
 				maskable[i] = false
 			}
 		}
@@ -557,17 +561,33 @@ func phoneDigitRun(s string) (digits int, internalDot bool) {
 func validIBANWindows(tokens []string) [][2]int {
 	var windows [][2]int
 	for i := 0; i < len(tokens); i++ {
-		for j := i + 1; j <= len(tokens); j++ {
-			candidate := strings.Join(tokens[i:j], "")
-			trimmed := trailingLetters(candidate)
-			if trimmed > maxIBANCurrencySuffix {
-				trimmed = maxIBANCurrencySuffix
+		var candidate strings.Builder
+		length, digits, trailing := 0, 0, 0
+		for j := i; j < len(tokens); j++ {
+			token := tokens[j]
+			candidate.WriteString(token)
+			length += len(token)
+			tokenDigits := 0
+			for k := 0; k < len(token); k++ {
+				if token[k] >= '0' && token[k] <= '9' {
+					tokenDigits++
+				}
 			}
-			if len(candidate)-trimmed > 34 {
+			digits += tokenDigits
+			if tokenDigits == 0 {
+				trailing += len(token)
+			} else {
+				trailing = trailingLetters(token)
+			}
+			trim := trailing
+			if trim > maxIBANCurrencySuffix {
+				trim = maxIBANCurrencySuffix
+			}
+			if length-trim > 34 || (length > 34 && (digits == 0 || trailing < 2)) {
 				break
 			}
-			if validIBANOrCurrency(candidate) {
-				windows = append(windows, [2]int{i, j})
+			if validIBANOrCurrency(candidate.String()) {
+				windows = append(windows, [2]int{i, j + 1})
 			}
 		}
 	}
@@ -707,20 +727,6 @@ func splitIBANTokens(token string) []string {
 	return strings.FieldsFunc(token, func(r rune) bool {
 		return r == ':' || r == '=' || r == '.' || r == '-' || r == '_'
 	})
-}
-
-// maskableIBANToken reports whether masking the whole raw token is safe. When
-// the IBAN follows a label but the prefix already carries digits
-// (3101:ES91…), the phone token keeps that prefix, so masking the raw token
-// would also hide the phone from cross-token windows.
-func maskableIBANToken(trimmed, ibanToken string) bool {
-	if ibanToken == trimmed {
-		return true
-	}
-	if i := strings.LastIndexAny(trimmed, ":=.-"); i > 0 {
-		return !strings.ContainsAny(trimmed[:i], "0123456789")
-	}
-	return true
 }
 
 // hasLabeledPhone accepts a phone explicitly introduced by a label even when

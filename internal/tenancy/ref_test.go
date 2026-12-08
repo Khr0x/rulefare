@@ -283,6 +283,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "long separator run", value: strings.Repeat("1-", 2000)},
 		{name: "long dotted numeric run", value: strings.Repeat("1.", 2000)},
 		{name: "long alphabetic suffix run", value: "A" + strings.Repeat("-AA", 2000)},
+		{name: "long alpha separator run", value: strings.Repeat("A-", 10000) + "A"},
 		{name: "long date run", value: strings.Repeat("2026-12-08-", 1000)},
 		{name: "long valid iban run", value: strings.Repeat("ES9121000418450200051332 ", 2000), want: []PIIKind{PIIBankAccount}},
 		{name: "unicode phone with long separator run", value: "contacto_interno_٢٢١٢" + strings.Repeat("-", 50) + "٣٤٥٦", want: []PIIKind{PIIPhone}},
