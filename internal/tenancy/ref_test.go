@@ -259,6 +259,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "dashed iban and phone before glued date", value: "ES91-2100-0418-4502-0005-1332-5551234567-2026-12-08", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "spaced international phone before dashed iban", value: "+690 3101-ES91-2100-0418-4502-0005-1332", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "short groups on both sides of iban", value: "3101-ES91-2100-0418-4502-0005-1332-555", want: []PIIKind{PIIBankAccount}},
+		{name: "short groups on both sides of split iban", value: "3101-ES91-2100-0418 4502-0005-1332-555", want: []PIIKind{PIIBankAccount}},
 		{name: "dashed iban and glued date", value: "ES91-2100-0418-4502-0005-1332-2026-12-08", want: []PIIKind{PIIBankAccount}},
 		{name: "invalid iban with word and phone", value: "ES00 referencia 5551234567", want: []PIIKind{PIIPhone}},
 		{name: "invalid iban with short words and phone", value: "ES00 dato ref 5551234567890", want: []PIIKind{PIIPhone}},

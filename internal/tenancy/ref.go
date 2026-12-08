@@ -385,7 +385,20 @@ func hasPhoneOutsideIBAN(value string) bool {
 	}
 	var phoneTokens []string
 	var phoneIndexes []int
+	windowsByRaw := make([][2]int, len(windows))
+	for k, window := range windows {
+		windowsByRaw[k] = [2]int{ibanIndexes[window[0]], ibanIndexes[window[1]-1]}
+	}
 	for i, token := range raw {
+		// A window spanning several raw tokens must separate the candidates
+		// before it from those after it, even when they land in other tokens.
+		for _, window := range windowsByRaw {
+			if window[0] < window[1] && window[1] == i {
+				phoneTokens = append(phoneTokens, "")
+				phoneIndexes = append(phoneIndexes, i)
+				break
+			}
+		}
 		if !validGroups[i] {
 			for _, part := range splitPhoneParts(token, false) {
 				part = phoneToken(part)
