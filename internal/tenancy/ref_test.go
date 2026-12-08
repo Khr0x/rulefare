@@ -137,6 +137,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with x extension and dotted accented label", value: "22123456x123.éxt123", want: []PIIKind{PIIPhone}},
 		{name: "phone with dotted numeric extension", value: "tel.22123456.12", want: []PIIKind{PIIPhone}},
 		{name: "phone with colon label and dotted numeric extension", value: "tel:22123456.12", want: []PIIKind{PIIPhone}},
+		{name: "phone with spaced label and dotted numeric extension", value: "tel: 22123456.12", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension and multiple trailing dots", value: "22123456x123...", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension, dots and currency", value: "22123456x123...MXN", want: []PIIKind{PIIPhone}},
 		{name: "phone before labeled extension", value: "contacto_22123456:ext123", want: []PIIKind{PIIPhone}},
@@ -182,6 +183,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "sixteen digit run", value: "1234567890123456"},
 		{name: "formatted sixteen digit run", value: "pedido_1234-5678-9012-3456"},
 		{name: "long separator run", value: strings.Repeat("1-", 2000)},
+		{name: "long dotted numeric run", value: strings.Repeat("1.", 2000)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := valuePIIKinds(tt.value)

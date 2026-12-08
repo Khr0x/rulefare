@@ -96,6 +96,7 @@ var (
 	ibanScanRe   = regexp.MustCompile(`[A-Z]{2}\d{2}[A-Z0-9]{11,32}`)
 	ibanShapeRe  = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
 	ibanPrefixRe = regexp.MustCompile(`^[A-Z]{2}\d{2}$`)
+	labelSpaceRe = regexp.MustCompile(`([:=])\s+`)
 	safeFieldRe  = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
 )
 
@@ -276,6 +277,7 @@ func valuePIIKinds(value string) []PIIKind {
 // inside tokens and across up to six tokens.
 func hasPhoneOutsideIBAN(value string) bool {
 	value = maskUUIDs(strings.ToUpper(value))
+	value = labelSpaceRe.ReplaceAllString(value, "$1")
 	if phoneFormatted(value) {
 		return true
 	}
@@ -346,6 +348,8 @@ func hasPhoneOutsideIBAN(value string) bool {
 func splitPhoneParts(token string) []string {
 	var parts []string
 	start := 0
+	letters := false
+	digits := 0
 	for i := 0; i < len(token); i++ {
 		c := token[i]
 		sep := c == ':' || c == '='
@@ -353,7 +357,7 @@ func splitPhoneParts(token string) []string {
 			r, _ := utf8.DecodeRuneInString(token[i+1:])
 			sep = r == '+' || unicode.IsLetter(r)
 			if unicode.IsDigit(r) {
-				sep = hasLabelAndPhone(token[:i])
+				sep = letters && digits >= 8
 			}
 		}
 		if sep {
@@ -362,28 +366,16 @@ func splitPhoneParts(token string) []string {
 			}
 			start = i + 1
 		}
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if r, _ := utf8.DecodeRuneInString(token[i:]); unicode.IsLetter(r) {
+			letters = true
+		}
 	}
 	if start < len(token) {
 		parts = append(parts, token[start:])
 	}
 	return parts
-}
-
-// hasLabelAndPhone reports a prefix with a label and at least eight digits,
-// so tel.22123456.12 splits its numeric extension but a large amount
-// (12345678.90) keeps its decimal part.
-func hasLabelAndPhone(prefix string) bool {
-	letters := false
-	digits := 0
-	for _, r := range prefix {
-		switch {
-		case unicode.IsLetter(r):
-			letters = true
-		case unicode.IsDigit(r):
-			digits++
-		}
-	}
-	return letters && digits >= 8
 }
 
 func phoneToken(token string) string {
