@@ -337,7 +337,17 @@ func phoneToken(token string) string {
 	}
 	// Removing a currency suffix can expose dots that preceded it.
 	token = strings.TrimRight(trimLetterDotSuffix(token), ".")
-	return trimXExtension(trimPhoneExtension(token))
+	return trimXExtension(trimPhoneExtension(trimIBANDotSuffix(token)))
+}
+
+// trimIBANDotSuffix removes an IBAN joined with a dot, so 3101.ES91… can
+// still join the previous phone group.
+func trimIBANDotSuffix(token string) string {
+	i := strings.LastIndexByte(token, '.')
+	if i <= 0 || i+1+4 > len(token) || !ibanPrefixRe.MatchString(token[i+1:i+5]) {
+		return token
+	}
+	return token[:i]
 }
 
 // trimPhoneExtension removes a trailing extension label such as ":ext" or
