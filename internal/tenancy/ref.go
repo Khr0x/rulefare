@@ -285,8 +285,9 @@ func hasPhoneOutsideIBAN(value string) bool {
 	var ibanIndexes []int
 	for i, token := range raw {
 		phoneTokens[i] = phoneToken(token)
-		ibanToken := stripIBANLabel(strings.Trim(token, `()[]{}<>,;:!?'"`))
-		if ibanToken != "" {
+		trimmed := strings.Trim(token, `()[]{}<>,;:!?'".`)
+		ibanToken := stripIBANLabel(trimmed)
+		if ibanToken != "" && maskableIBANToken(trimmed, ibanToken) {
 			ibanTokens = append(ibanTokens, ibanToken)
 			ibanIndexes = append(ibanIndexes, i)
 		}
@@ -324,7 +325,7 @@ func hasPhoneOutsideIBAN(value string) bool {
 // currency-like suffix such as ".MXN" so a phone followed by a currency can
 // still be checked. Dots and dashes inside a phone are kept.
 func phoneToken(token string) string {
-	token = strings.Trim(token, `()[]{}<>,;!?'"`)
+	token = strings.Trim(token, `()[]{}<>,;!?'".`)
 	// Trailing dots are sentence punctuation, not part of an extension.
 	token = strings.TrimRight(token, ".")
 	if i := strings.IndexAny(token, ":="); i > 0 && i+1 < len(token) {
@@ -407,6 +408,20 @@ func trimLetterDotSuffix(token string) string {
 		}
 	}
 	return token[:i]
+}
+
+// maskableIBANToken reports whether masking the whole raw token is safe. When
+// the IBAN follows a label but the prefix already carries digits
+// (3101:ES91…), the phone token keeps that prefix, so masking the raw token
+// would also hide the phone from cross-token windows.
+func maskableIBANToken(trimmed, ibanToken string) bool {
+	if ibanToken == trimmed {
+		return true
+	}
+	if i := strings.LastIndexAny(trimmed, ":=."); i > 0 {
+		return !strings.ContainsAny(trimmed[:i], "0123456789")
+	}
+	return true
 }
 
 func maskUUIDs(value string) string {
