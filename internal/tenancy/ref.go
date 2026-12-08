@@ -293,9 +293,6 @@ func hasPhoneOutsideIBAN(value string) bool {
 		return true
 	}
 	raw := strings.Fields(value)
-	hasIBAN := containsValidIBAN(value)
-	var phoneTokens []string
-	var phoneIndexes []int
 	var ibanTokens []string
 	var ibanIndexes []int
 	maskable := make([]bool, len(raw))
@@ -303,14 +300,6 @@ func hasPhoneOutsideIBAN(value string) bool {
 		maskable[i] = true
 	}
 	for i, token := range raw {
-		allowFormatted := hasIBAN && i > 0 && isIBANGroup(raw[i-1])
-		for _, part := range splitPhoneParts(token, allowFormatted) {
-			part = phoneToken(part)
-			if part != "" {
-				phoneTokens = append(phoneTokens, part)
-				phoneIndexes = append(phoneIndexes, i)
-			}
-		}
 		trimmed := strings.Trim(token, `()[]{}<>,;:!?'".`)
 		for _, part := range splitIBANTokens(trimmed) {
 			if part == "" {
@@ -320,6 +309,19 @@ func hasPhoneOutsideIBAN(value string) bool {
 			ibanIndexes = append(ibanIndexes, i)
 			if !maskableIBANToken(trimmed, part) {
 				maskable[i] = false
+			}
+		}
+	}
+	validGroups := validIBANIndexes(ibanTokens, ibanIndexes)
+	var phoneTokens []string
+	var phoneIndexes []int
+	for i, token := range raw {
+		allowFormatted := i > 0 && validGroups[i-1]
+		for _, part := range splitPhoneParts(token, allowFormatted) {
+			part = phoneToken(part)
+			if part != "" {
+				phoneTokens = append(phoneTokens, part)
+				phoneIndexes = append(phoneIndexes, i)
 			}
 		}
 	}
@@ -421,18 +423,23 @@ func phoneDigitRun(s string) (digits int, internalDot bool) {
 	return digits, internalDot
 }
 
-// isIBANGroup reports a four-character alphanumeric IBAN group.
-func isIBANGroup(token string) bool {
-	if len(token) != 4 {
-		return false
-	}
-	for i := 0; i < len(token); i++ {
-		c := token[i]
-		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
-			return false
+// validIBANIndexes returns the raw token positions covered by a valid IBAN.
+func validIBANIndexes(tokens []string, indexes []int) map[int]bool {
+	groups := map[int]bool{}
+	for i := 0; i < len(tokens); i++ {
+		for j := i + 1; j <= len(tokens); j++ {
+			candidate := strings.Join(tokens[i:j], "")
+			if len(candidate) > 34 {
+				break
+			}
+			if validIBAN(candidate) {
+				for k := i; k < j; k++ {
+					groups[indexes[k]] = true
+				}
+			}
 		}
 	}
-	return true
+	return groups
 }
 
 func phoneToken(token string) string {

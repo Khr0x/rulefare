@@ -187,6 +187,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "grouped iban and twelve digit dotted phone with trailing dot", value: "ES91 2100 0418 4502 0005 1332.525512345678.", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and formatted twelve digit phone", value: "ES91 2100 0418 4502 0005 1332.525.512.345678", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "iban and unrelated dotted identifier", value: "ES91 2100 0418 4502 0005 1332 referencia 1234.5678.90123456", want: []PIIKind{PIIBankAccount}},
+		{name: "iban and short word before dotted identifier", value: "ES91 2100 0418 4502 0005 1332 nota 1234.5678.90123456", want: []PIIKind{PIIBankAccount}},
 		{name: "grouped iban and colon phone", value: "ES91 2100 0418 4502 0005 1332:5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and labeled grouped phone", value: "ES91 2100 0418 4502 0005 1332:+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and dotted grouped phone", value: "ES91 2100 0418 4502 0005 1332.+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
