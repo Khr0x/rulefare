@@ -22,6 +22,8 @@ func TestParseOpaqueRef(t *testing.T) {
 		"pedido_1234-5678-9012-3456",
 		"1234.5678.90123456",
 		"pedido-1234.5678.90123456",
+		"ORD1TEL22123456",
+		"ORDATEL22123456",
 		strings.Repeat("a", maxOpaqueRefLength),
 	}
 	for _, raw := range valid {
@@ -153,6 +155,9 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with label and glued word", value: "tel.22123456nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with label and glued extension letters", value: "tel.22123456extABC", want: []PIIKind{PIIPhone}},
 		{name: "phone with glued label and no separator", value: "tel22123456", want: []PIIKind{PIIPhone}},
+		{name: "phone with glued label and following date", value: "tel22123456 2026-12-08", want: []PIIKind{PIIPhone}},
+		{name: "label inside alphanumeric reference", value: "ORD1TEL22123456"},
+		{name: "label inside letters reference", value: "ORDATEL22123456"},
 		{name: "phone with underscore label and glued word", value: "nota_tel.22123456nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with hyphen label and glued word", value: "nota-tel.22123456nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with parenthesized label and glued word", value: "(tel.22123456nota)", want: []PIIKind{PIIPhone}},
@@ -209,6 +214,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "opaque reference", value: "cus_01H8XYZABCDEF"},
 		{name: "invalid dni letter", value: "12345678A"},
 		{name: "invalid iban checksum", value: "ES00 2100 0418 4502 0005 1332"},
+		{name: "grouped iban with twelve digit group", value: "ES91 210004184502 00051332", want: []PIIKind{PIIBankAccount}},
 		{name: "punctuation only", value: strings.Repeat("! ", 100)},
 		{name: "sixteen digit run", value: "1234567890123456"},
 		{name: "formatted sixteen digit run", value: "pedido_1234-5678-9012-3456"},

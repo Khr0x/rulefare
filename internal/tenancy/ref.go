@@ -102,8 +102,8 @@ var (
 	ibanPrefixRe   = regexp.MustCompile(`^[A-Z]{2}\d{2}$`)
 	colonSpaceRe   = regexp.MustCompile(`([:=])\s+`)
 	labelDotRe     = regexp.MustCompile(`([A-Z])\.\s+`)
-	labeledPhoneRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]*(\+?\p{Nd}[\p{Nd}\s().-]{6,}\p{Nd})`)
-	labelPrefixRe  = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]*\p{Nd}{8,}$`)
+	labeledPhoneRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]*(\+?\p{Nd}[\p{Nd}\s().-]{6,}\p{Nd})`)
+	labelPrefixRe  = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]*\p{Nd}{8,}$`)
 	safeFieldRe    = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
 )
 
@@ -312,7 +312,8 @@ func hasPhoneOutsideIBAN(value string) bool {
 			}
 		}
 	}
-	validGroups := validIBANIndexes(ibanTokens, ibanIndexes)
+	windows := validIBANWindows(ibanTokens)
+	validGroups := validIBANGroupIndexes(windows, ibanIndexes)
 	var phoneTokens []string
 	var phoneIndexes []int
 	for i, token := range raw {
@@ -326,20 +327,14 @@ func hasPhoneOutsideIBAN(value string) bool {
 		}
 	}
 	masked := make([]bool, len(raw))
-	maskValidIBANs(ibanTokens, ibanIndexes, maskable, masked)
+	maskValidIBANs(windows, ibanIndexes, maskable, masked)
 	maskInvalidIBANsByLength(ibanTokens, ibanIndexes, maskable, masked)
 	for i := range phoneTokens {
-		if phoneTokens[i] == "" {
+		if masked[phoneIndexes[i]] || phoneTokens[i] == "" {
 			continue
 		}
-		// A token masked as part of an IBAN can still carry a phone before
-		// the account (5551234567:ES91…); masking only hides cross-token
-		// IBAN groups.
 		if intraTokenPhone(phoneTokens[i]) {
 			return true
-		}
-		if masked[phoneIndexes[i]] {
-			continue
 		}
 		for j := i + 1; j <= len(phoneTokens) && j-i <= 6; j++ {
 			if masked[phoneIndexes[j-1]] || phoneTokens[j-1] == "" {
@@ -423,9 +418,9 @@ func phoneDigitRun(s string) (digits int, internalDot bool) {
 	return digits, internalDot
 }
 
-// validIBANIndexes returns the raw token positions covered by a valid IBAN.
-func validIBANIndexes(tokens []string, indexes []int) map[int]bool {
-	groups := map[int]bool{}
+// validIBANWindows returns the token ranges that form a valid IBAN.
+func validIBANWindows(tokens []string) [][2]int {
+	var windows [][2]int
 	for i := 0; i < len(tokens); i++ {
 		for j := i + 1; j <= len(tokens); j++ {
 			candidate := strings.Join(tokens[i:j], "")
@@ -433,10 +428,19 @@ func validIBANIndexes(tokens []string, indexes []int) map[int]bool {
 				break
 			}
 			if validIBAN(candidate) {
-				for k := i; k < j; k++ {
-					groups[indexes[k]] = true
-				}
+				windows = append(windows, [2]int{i, j})
 			}
+		}
+	}
+	return windows
+}
+
+// validIBANGroupIndexes maps the raw token positions covered by any window.
+func validIBANGroupIndexes(windows [][2]int, indexes []int) map[int]bool {
+	groups := map[int]bool{}
+	for _, window := range windows {
+		for k := window[0]; k < window[1]; k++ {
+			groups[indexes[k]] = true
 		}
 	}
 	return groups
@@ -553,8 +557,22 @@ func maskableIBANToken(trimmed, ibanToken string) bool {
 // arbitrary text follows the digits (tel.22123456nota).
 func hasLabeledPhone(value string) bool {
 	for _, match := range labeledPhoneRe.FindAllStringSubmatch(value, -1) {
-		if phoneFormatted(match[1]) {
+		if labeledPhoneWindow(match[1]) {
 			return true
+		}
+	}
+	return false
+}
+
+// labeledPhoneWindow finds a phone-length window inside a labeled capture so
+// a following date does not make the whole candidate exceed 15 digits.
+func labeledPhoneWindow(s string) bool {
+	tokens := strings.Fields(s)
+	for i := 0; i < len(tokens); i++ {
+		for j := i + 1; j <= len(tokens) && j-i <= 6; j++ {
+			if phoneFormatted(strings.Join(tokens[i:j], " ")) {
+				return true
+			}
 		}
 	}
 	return false
@@ -566,19 +584,11 @@ func maskUUIDs(value string) string {
 	return uuidSearchRe.ReplaceAllString(value, "Z")
 }
 
-func maskValidIBANs(tokens []string, indexes []int, maskable, masked []bool) {
-	for i := 0; i < len(tokens); i++ {
-		for j := i + 1; j <= len(tokens); j++ {
-			candidate := strings.Join(tokens[i:j], "")
-			if len(candidate) > 34 {
-				break
-			}
-			if validIBAN(candidate) {
-				for k := i; k < j; k++ {
-					if maskable[indexes[k]] {
-						masked[indexes[k]] = true
-					}
-				}
+func maskValidIBANs(windows [][2]int, indexes []int, maskable, masked []bool) {
+	for _, window := range windows {
+		for k := window[0]; k < window[1]; k++ {
+			if maskable[indexes[k]] {
+				masked[indexes[k]] = true
 			}
 		}
 	}
@@ -786,18 +796,7 @@ func containsValidIBAN(value string) bool {
 	// Whitespace-separated IBAN: try every consecutive token window after
 	// trimming surrounding punctuation, dropping empty tokens and labels.
 	tokens := normalizedIBANTokens(value)
-	for i := 0; i < len(tokens); i++ {
-		for j := i + 1; j <= len(tokens); j++ {
-			candidate := strings.Join(tokens[i:j], "")
-			if len(candidate) > 34 {
-				break
-			}
-			if validIBAN(candidate) {
-				return true
-			}
-		}
-	}
-	return false
+	return len(validIBANWindows(tokens)) > 0
 }
 
 func validIBAN(candidate string) bool {
