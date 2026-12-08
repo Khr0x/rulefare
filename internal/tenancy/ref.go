@@ -400,6 +400,8 @@ func hasPhoneOutsideIBAN(value string) bool {
 		// contiguous non-window groups, in original order, so a phone glued
 		// before or after the account can join a neighbouring group.
 		var group []string
+		sideCandidate := false
+		afterWindow := false
 		flush := func() {
 			if len(group) == 0 {
 				return
@@ -416,16 +418,26 @@ func hasPhoneOutsideIBAN(value string) bool {
 					digits++
 				}
 			}
-			if p == "" || digits == 0 || digits > 15 {
+			if p == "" || digits == 0 {
 				return
+			}
+			if digits > 15 && !leadingPhoneBeforeDate(p) {
+				return
+			}
+			// Do not join fragments from opposite sides of the account.
+			if afterWindow && sideCandidate {
+				phoneTokens = append(phoneTokens, "")
+				phoneIndexes = append(phoneIndexes, i)
 			}
 			phoneTokens = append(phoneTokens, p)
 			phoneIndexes = append(phoneIndexes, i)
 			maskable[i] = false
+			sideCandidate = true
 		}
 		for _, part := range partsByRaw[i] {
 			if part.inWindow {
 				flush()
+				afterWindow = true
 				continue
 			}
 			group = append(group, part.text)
@@ -819,6 +831,11 @@ func intraTokenPhone(token string) bool {
 	if leadingPhoneBeforeDate(token) {
 		return true
 	}
+	return scanTokenPhone(token)
+}
+
+// scanTokenPhone scans one token without the date-prefix special case.
+func scanTokenPhone(token string) bool {
 	for start := 0; start < len(token); {
 		r, size := utf8.DecodeRuneInString(token[start:])
 		if r != '+' && !unicode.IsDigit(r) {
@@ -871,9 +888,8 @@ func intraTokenPhone(token string) bool {
 
 // leadingPhoneBeforeDate accepts a phone followed by a date glued with a
 // dash, which would otherwise form an overlong numeric run. The date may be
-// followed by a reference suffix and the phone is bounded inside the token so
-// a reference prefix cannot hide the number or turn the whole key into the
-// candidate.
+// followed by a reference suffix; the prefix before it is scanned with the
+// normal token limits instead of validating the whole key.
 func leadingPhoneBeforeDate(token string) bool {
 	for _, loc := range dateSearchRe.FindAllStringIndex(token, -1) {
 		start := loc[0]
@@ -886,58 +902,22 @@ func leadingPhoneBeforeDate(token string) bool {
 				continue
 			}
 		}
-		if trailingPhoneCandidate(token[:start-1]) {
+		if scanTokenPhone(tailRunes(token[:start-1], maxPhoneScanLength)) {
 			return true
 		}
 	}
 	return false
 }
 
-// trailingPhoneCandidate looks for a phone suffix that starts after a
-// non-alphanumeric boundary, so pedido_5551234567 is a phone but
-// ORD1TEL22123456 is not.
-func trailingPhoneCandidate(prefix string) bool {
-	if phoneFormatted(prefix) {
-		return true
-	}
-	start := len(prefix)
-	for start > 0 && len(prefix)-start <= maxPhoneScanLength {
-		r, size := utf8.DecodeLastRuneInString(prefix[:start])
-		if !phoneRune(r) {
-			break
-		}
+// tailRunes returns at most limit trailing runes, keeping the date-prefix
+// check linear on long metadata values.
+func tailRunes(value string, limit int) string {
+	start := len(value)
+	for start > 0 && len(value)-start < limit {
+		_, size := utf8.DecodeLastRuneInString(value[:start])
 		start -= size
 	}
-	run := prefix[start:]
-	if len(run) > maxPhoneScanLength {
-		return false
-	}
-	digits := 0
-	for _, r := range run {
-		if unicode.IsDigit(r) {
-			digits++
-		}
-	}
-	// An overlong run is one number, not a phone starting at each separator;
-	// this keeps the digit groups of a dashed IBAN from becoming a candidate.
-	if digits > 15 {
-		return false
-	}
-	for i := start; i < len(prefix); {
-		r, size := utf8.DecodeRuneInString(prefix[i:])
-		if r == '+' || unicode.IsDigit(r) {
-			boundary := i == 0
-			if i > 0 {
-				prev, _ := utf8.DecodeLastRuneInString(prefix[:i])
-				boundary = !unicode.IsLetter(prev) && !unicode.IsDigit(prev)
-			}
-			if boundary && phoneFormatted(strings.TrimRight(prefix[i:], " .-()")) {
-				return true
-			}
-		}
-		i += size
-	}
-	return false
+	return value[start:]
 }
 
 func phoneRune(r rune) bool {
