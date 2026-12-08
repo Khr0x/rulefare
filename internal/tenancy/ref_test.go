@@ -51,6 +51,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"contacto_22123456",
 		"22123456x123",
 		"5551234567-2026-12-08",
+		"5551234567MXN",
 		"pedido_5551234567-2026-12-08",
 		"pedido_5551234567-2026-12-08_rev",
 		"pedido123456-5551234567-2026-12-08_rev",
@@ -194,6 +195,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with glued label and compact international", value: "Tel+6903101", want: []PIIKind{PIIPhone}},
 		{name: "phone with glued label and following date", value: "tel22123456 2026-12-08", want: []PIIKind{PIIPhone}},
 		{name: "phone before glued date", value: "5551234567-2026-12-08", want: []PIIKind{PIIPhone}},
+		{name: "phone with glued currency", value: "5551234567MXN", want: []PIIKind{PIIPhone}},
 		{name: "phone after reference prefix and glued date", value: "pedido_5551234567-2026-12-08", want: []PIIKind{PIIPhone}},
 		{name: "phone after reference prefix and dated suffix", value: "pedido_5551234567-2026-12-08_rev", want: []PIIKind{PIIPhone}},
 		{name: "phone after numeric reference prefix", value: "pedido123456-5551234567-2026-12-08_rev", want: []PIIKind{PIIPhone}},
@@ -399,11 +401,13 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 
 func TestDetectPIIAccentedFieldNames(t *testing.T) {
 	metadata := map[string]string{
-		"teléfono":           "+52 55 1234 5678",
-		"correo_electrónico": "ana@example.com",
+		"teléfono":           "sin verificar",
+		"correo_electrónico": "sin verificar",
+		"móvil":              "sin verificar",
 	}
 	want := []PIIFinding{
 		{Field: "correo_electrónico", Kind: PIIEmail},
+		{Field: "móvil", Kind: PIIPhone},
 		{Field: "teléfono", Kind: PIIPhone},
 	}
 	if got := DetectPII(metadata); !slices.Equal(got, want) {
@@ -461,17 +465,18 @@ func TestWarnPIIRedactsPhoneFieldNames(t *testing.T) {
 		"nota-tel.22123456nota":                  "ana@example.com",
 		"tel22123456":                            "ana@example.com",
 		"5551234567-2026-12-08":                  "ana@example.com",
+		"5551234567MXN":                          "ana@example.com",
 		"pedido_5551234567-2026-12-08":           "ana@example.com",
 		"pedido_5551234567-2026-12-08_rev":       "ana@example.com",
 		"pedido123456-5551234567-2026-12-08_rev": "ana@example.com",
 		"contacto_22123456:ext123":               "ana@example.com",
 	}
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 48 {
+	if len(findings) != 50 {
 		t.Fatalf("WarnPII() = %v, want phone and email findings for every key", findings)
 	}
 	raw := logs.String()
-	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "22123456x123", "22123456x123.", "22123456x123...", "22123456x123...MXN", "22123456x123.-", "22123456x123-MXN", "22123456x123,-", "22123456x123.ext123", "22123456x123ext123", "22123456x123.éxt123", "tel.22123456.12", "22123456ext123", "tel.22123456ext123nota", "tel.22123456nota", "nota_tel.22123456nota", "nota-tel.22123456nota", "tel22123456", "5551234567-2026-12-08", "pedido_5551234567-2026-12-08", "pedido_5551234567-2026-12-08_rev", "pedido123456-5551234567-2026-12-08_rev", "contacto_22123456:ext123", "ana@example.com"} {
+	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "22123456x123", "22123456x123.", "22123456x123...", "22123456x123...MXN", "22123456x123.-", "22123456x123-MXN", "22123456x123,-", "22123456x123.ext123", "22123456x123ext123", "22123456x123.éxt123", "tel.22123456.12", "22123456ext123", "tel.22123456ext123nota", "tel.22123456nota", "nota_tel.22123456nota", "nota-tel.22123456nota", "tel22123456", "5551234567-2026-12-08", "5551234567MXN", "pedido_5551234567-2026-12-08", "pedido_5551234567-2026-12-08_rev", "pedido123456-5551234567-2026-12-08_rev", "contacto_22123456:ext123", "ana@example.com"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains %q: %s", secret, raw)
 		}

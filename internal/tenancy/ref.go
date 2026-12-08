@@ -183,8 +183,9 @@ var sensitiveFields = map[string]PIIKind{
 	"correoelectronico": PIIEmail, "contactemail": PIIEmail,
 	"phone": PIIPhone, "phonenumber": PIIPhone, "telephone": PIIPhone,
 	"telefono": PIIPhone, "tel": PIIPhone, "mobile": PIIPhone,
-	"mobilephone": PIIPhone, "cellphone": PIIPhone, "whatsapp": PIIPhone,
-	"iban": PIIBankAccount, "bankaccount": PIIBankAccount,
+	"movil": PIIPhone, "mobilephone": PIIPhone, "cellphone": PIIPhone,
+	"whatsapp": PIIPhone,
+	"iban":     PIIBankAccount, "bankaccount": PIIBankAccount,
 	"document": PIIDocument, "documents": PIIDocument, "documento": PIIDocument,
 	"documentos": PIIDocument, "passport": PIIDocument, "pasaporte": PIIDocument,
 	"passportnumber": PIIDocument, "documentnumber": PIIDocument,
@@ -651,6 +652,7 @@ func phoneToken(token string) string {
 		before := token
 		token = strings.TrimRight(token, `()[]{}<>,;!?'".-`)
 		token = trimCurrencySuffix(token)
+		token = trimGluedCurrency(token)
 		token = trimExtSuffix(token)
 		token = trimXExtension(token)
 		token = trimIBANDotSuffix(token)
@@ -699,6 +701,20 @@ func trimXExtension(token string) string {
 		}
 	}
 	return token
+}
+
+// trimGluedCurrency removes a currency code written directly after the
+// digits (5551234567MXN) while keeping a one-letter extension marker such as
+// pedido-5551234567X.
+func trimGluedCurrency(token string) string {
+	i := len(token)
+	for i > 0 && token[i-1] >= 'A' && token[i-1] <= 'Z' {
+		i--
+	}
+	if i == 0 || len(token)-i < 2 || token[i-1] < '0' || token[i-1] > '9' {
+		return token
+	}
+	return token[:i]
 }
 
 // trimCurrencySuffix removes a trailing currency-like suffix after the last
