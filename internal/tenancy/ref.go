@@ -15,6 +15,10 @@ import (
 // identifier in requests and logs.
 const maxOpaqueRefLength = 128
 
+// maxPhoneNormalizeSteps bounds repeated suffix removal so adversarial nested
+// suffixes cannot make DetectPII quadratic.
+const maxPhoneNormalizeSteps = 32
+
 // maxPhoneScanLength bounds one intra-token candidate. A formatted phone with
 // up to 15 digits fits well below it; the cap keeps adversarial separator runs
 // from making DetectPII quadratic.
@@ -96,7 +100,7 @@ var (
 	ibanScanRe   = regexp.MustCompile(`[A-Z]{2}\d{2}[A-Z0-9]{11,32}`)
 	ibanShapeRe  = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
 	ibanPrefixRe = regexp.MustCompile(`^[A-Z]{2}\d{2}$`)
-	labelSpaceRe = regexp.MustCompile(`([:=])\s+`)
+	labelSpaceRe = regexp.MustCompile(`([:=.])\s+`)
 	safeFieldRe  = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
 )
 
@@ -380,10 +384,11 @@ func splitPhoneParts(token string) []string {
 
 func phoneToken(token string) string {
 	token = strings.Trim(token, `()[]{}<>,;!?'".`)
-	for {
+	for steps := 0; steps < maxPhoneNormalizeSteps; steps++ {
 		before := token
 		token = strings.TrimRight(token, `()[]{}<>,;!?'".-`)
 		token = trimCurrencySuffix(token)
+		token = trimExtSuffix(token)
 		token = trimXExtension(token)
 		token = trimIBANDotSuffix(token)
 		if token == before {
@@ -391,6 +396,20 @@ func phoneToken(token string) string {
 		}
 	}
 	return token
+}
+
+// trimExtSuffix removes a trailing extension written as ext123.
+func trimExtSuffix(token string) string {
+	i := strings.LastIndex(token, "EXT")
+	if i <= 0 || i+3 >= len(token) {
+		return token
+	}
+	for j := i + 3; j < len(token); j++ {
+		if token[j] < '0' || token[j] > '9' {
+			return token
+		}
+	}
+	return token[:i]
 }
 
 // trimIBANDotSuffix removes an IBAN joined with a dot, so 3101.ES91… can
