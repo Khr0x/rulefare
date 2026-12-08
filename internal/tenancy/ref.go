@@ -102,7 +102,7 @@ var (
 	ibanPrefixRe   = regexp.MustCompile(`^[A-Z]{2}\d{2}$`)
 	colonSpaceRe   = regexp.MustCompile(`([:=])\s+`)
 	labelDotRe     = regexp.MustCompile(`([A-Z])\.\s+`)
-	labeledPhoneRe = regexp.MustCompile(`(?i)(?:^|[\s_])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s]+(\+?\d[\d\s().-]{6,}\d)`)
+	labeledPhoneRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s]+(\+?\d[\d\s().-]{6,}\d)`)
 	safeFieldRe    = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
 )
 
