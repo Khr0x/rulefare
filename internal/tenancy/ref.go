@@ -341,14 +341,19 @@ func hasPhoneOutsideIBAN(value string) bool {
 // currency-like suffix such as ".MXN" so a phone followed by a currency can
 // still be checked. Dots and dashes inside a phone are kept.
 // splitPhoneParts separates glued labels, extensions and a dotted country
-// code from a phone token. A dot is only a separator before a plus sign, so
-// formatted phones such as 555.123.4567 stay together.
+// code or label from a phone token. A dot is a separator before a plus sign
+// or a letter; formatted phones such as 555.123.4567 stay together.
 func splitPhoneParts(token string) []string {
 	var parts []string
 	start := 0
 	for i := 0; i < len(token); i++ {
 		c := token[i]
-		if c == ':' || c == '=' || (c == '.' && i+1 < len(token) && token[i+1] == '+') {
+		sep := c == ':' || c == '='
+		if c == '.' && i+1 < len(token) {
+			next := token[i+1]
+			sep = next == '+' || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z')
+		}
+		if sep {
 			if i > start {
 				parts = append(parts, token[start:i])
 			}
