@@ -63,6 +63,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"tel.22123456nota",
 		"nota_tel.22123456nota",
 		"nota-tel.22123456nota",
+		"tel22123456",
 		"contacto_22123456:ext123",
 		"ES9121000418450200051332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
@@ -151,6 +152,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with plain extension and glued label", value: "tel.22123456ext123nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with label and glued word", value: "tel.22123456nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with label and glued extension letters", value: "tel.22123456extABC", want: []PIIKind{PIIPhone}},
+		{name: "phone with glued label and no separator", value: "tel22123456", want: []PIIKind{PIIPhone}},
 		{name: "phone with underscore label and glued word", value: "nota_tel.22123456nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with hyphen label and glued word", value: "nota-tel.22123456nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with parenthesized label and glued word", value: "(tel.22123456nota)", want: []PIIKind{PIIPhone}},
@@ -383,14 +385,15 @@ func TestWarnPIIRedactsPhoneFieldNames(t *testing.T) {
 		"tel.22123456nota":         "ana@example.com",
 		"nota_tel.22123456nota":    "ana@example.com",
 		"nota-tel.22123456nota":    "ana@example.com",
+		"tel22123456":              "ana@example.com",
 		"contacto_22123456:ext123": "ana@example.com",
 	}
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 38 {
+	if len(findings) != 40 {
 		t.Fatalf("WarnPII() = %v, want phone and email findings for every key", findings)
 	}
 	raw := logs.String()
-	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "22123456x123", "22123456x123.", "22123456x123...", "22123456x123...MXN", "22123456x123.-", "22123456x123-MXN", "22123456x123,-", "22123456x123.ext123", "22123456x123ext123", "22123456x123.éxt123", "tel.22123456.12", "22123456ext123", "tel.22123456ext123nota", "tel.22123456nota", "nota_tel.22123456nota", "nota-tel.22123456nota", "contacto_22123456:ext123", "ana@example.com"} {
+	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "22123456x123", "22123456x123.", "22123456x123...", "22123456x123...MXN", "22123456x123.-", "22123456x123-MXN", "22123456x123,-", "22123456x123.ext123", "22123456x123ext123", "22123456x123.éxt123", "tel.22123456.12", "22123456ext123", "tel.22123456ext123nota", "tel.22123456nota", "nota_tel.22123456nota", "nota-tel.22123456nota", "tel22123456", "contacto_22123456:ext123", "ana@example.com"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains %q: %s", secret, raw)
 		}

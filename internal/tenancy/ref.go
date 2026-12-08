@@ -102,8 +102,8 @@ var (
 	ibanPrefixRe   = regexp.MustCompile(`^[A-Z]{2}\d{2}$`)
 	colonSpaceRe   = regexp.MustCompile(`([:=])\s+`)
 	labelDotRe     = regexp.MustCompile(`([A-Z])\.\s+`)
-	labeledPhoneRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]+(\+?\p{Nd}[\p{Nd}\s().-]{6,}\p{Nd})`)
-	labelPrefixRe  = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]+\p{Nd}{8,}$`)
+	labeledPhoneRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]*(\+?\p{Nd}[\p{Nd}\s().-]{6,}\p{Nd})`)
+	labelPrefixRe  = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]*\p{Nd}{8,}$`)
 	safeFieldRe    = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
 )
 
@@ -372,7 +372,7 @@ func splitPhoneParts(token string, allowFormatted bool) []string {
 			r, _ := utf8.DecodeRuneInString(token[i+1:])
 			sep = r == '+' || unicode.IsLetter(r)
 			if unicode.IsDigit(r) {
-				sep = labelPrefixRe.MatchString(token[:i])
+				sep = hasLabelPrefix(token[:i])
 				if !sep && digits > 0 && (allowFormatted || dots == 0) {
 					suffixDigits, suffixDot := phoneDigitRun(token[i+1:])
 					sep = suffixDigits >= 8 && suffixDigits <= 15 && (!suffixDot || allowFormatted)
@@ -440,6 +440,15 @@ func validIBANIndexes(tokens []string, indexes []int) map[int]bool {
 		}
 	}
 	return groups
+}
+
+// hasLabelPrefix bounds the prefix examined for a phone label, keeping the
+// dotted-suffix check linear on long tokens.
+func hasLabelPrefix(prefix string) bool {
+	if len(prefix) > 64 {
+		prefix = prefix[len(prefix)-64:]
+	}
+	return labelPrefixRe.MatchString(prefix)
 }
 
 func phoneToken(token string) string {
