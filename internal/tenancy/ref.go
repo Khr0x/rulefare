@@ -327,8 +327,8 @@ func hasPhoneOutsideIBAN(value string) bool {
 // still be checked. Dots and dashes inside a phone are kept.
 func phoneToken(token string) string {
 	token = strings.Trim(token, `()[]{}<>,;!?'".`)
-	// Trailing dots are sentence punctuation, not part of an extension.
-	token = strings.TrimRight(token, ".")
+	// Trailing dots and dashes are sentence punctuation, not extensions.
+	token = strings.TrimRight(token, ".-")
 	if i := strings.IndexAny(token, ":="); i > 0 && i+1 < len(token) {
 		// Only treat the prefix as a label when it does not already hold a
 		// phone: contacto_22123456:ext123 must keep the number.
@@ -337,7 +337,7 @@ func phoneToken(token string) string {
 		}
 	}
 	// Removing a currency suffix can expose dots that preceded it.
-	token = strings.TrimRight(trimLetterDotSuffix(token), ".")
+	token = strings.TrimRight(trimLetterDotSuffix(token), ".-")
 	return trimXExtension(trimPhoneExtension(trimIBANDotSuffix(token)))
 }
 
