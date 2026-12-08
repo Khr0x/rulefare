@@ -24,6 +24,10 @@ const maxPhoneNormalizeSteps = 32
 // from making DetectPII quadratic.
 const maxPhoneScanLength = 64
 
+// maxIBANCurrencySuffix bounds the letters removed from a glued currency
+// code, keeping IBAN window detection linear on long alphabetic runs.
+const maxIBANCurrencySuffix = 4
+
 // OpaqueRef is a reference to a customer stored in another system. The core
 // never receives the customer's identity: a valid reference contains only
 // identifier characters and is rejected when it looks like personal data.
@@ -555,10 +559,11 @@ func validIBANWindows(tokens []string) [][2]int {
 	for i := 0; i < len(tokens); i++ {
 		for j := i + 1; j <= len(tokens); j++ {
 			candidate := strings.Join(tokens[i:j], "")
-			if len(candidate) > 34 {
+			trailing := trailingLetters(candidate)
+			if len(candidate)-trailing > 34 || (len(candidate) > 34 && trailing > maxIBANCurrencySuffix) {
 				break
 			}
-			if validIBAN(candidate) || validIBAN(trimIBANCurrency(candidate)) {
+			if validIBANOrCurrency(candidate) {
 				windows = append(windows, [2]int{i, j})
 			}
 		}
@@ -566,20 +571,35 @@ func validIBANWindows(tokens []string) [][2]int {
 	return windows
 }
 
-// trimIBANCurrency removes a currency-like suffix glued to the last IBAN
-// group (…1332EUR) so the account end is still recognized.
-func trimIBANCurrency(candidate string) string {
-	i := len(candidate)
-	for i > 0 && candidate[i-1] >= 'A' && candidate[i-1] <= 'Z' {
+// validIBANOrCurrency accepts a valid IBAN, optionally with a currency-like
+// suffix glued to its last group (…1332EUR or …001MUREUR). All the trailing
+// letters are letters of the IBAN, so the suffix length is found by testing.
+func validIBANOrCurrency(candidate string) bool {
+	if validIBAN(candidate) {
+		return true
+	}
+	trailing := trailingLetters(candidate)
+	if trailing > maxIBANCurrencySuffix {
+		trailing = maxIBANCurrencySuffix
+	}
+	for remove := 2; remove <= trailing; remove++ {
+		end := len(candidate) - remove
+		if end < 1 {
+			continue
+		}
+		if validIBAN(candidate[:end]) {
+			return true
+		}
+	}
+	return false
+}
+
+func trailingLetters(value string) int {
+	i := len(value)
+	for i > 0 && value[i-1] >= 'A' && value[i-1] <= 'Z' {
 		i--
 	}
-	if i == len(candidate) || len(candidate)-i < 2 || i == 0 {
-		return candidate
-	}
-	if candidate[i-1] < '0' || candidate[i-1] > '9' {
-		return candidate
-	}
-	return candidate[:i]
+	return len(value) - i
 }
 
 // validIBANGroupIndexes maps the raw token positions covered by any window.
