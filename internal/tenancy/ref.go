@@ -350,6 +350,19 @@ func trimPhoneExtension(token string) string {
 		return token
 	}
 	suffix := token[i+1:]
+	numeric := true
+	for j := 0; j < len(suffix); j++ {
+		if suffix[j] < '0' || suffix[j] > '9' {
+			numeric = false
+			break
+		}
+	}
+	if numeric {
+		if len(suffix) > 6 {
+			return token
+		}
+		return token[:i]
+	}
 	if suffix[0] < 'A' || suffix[0] > 'Z' {
 		return token
 	}
@@ -482,21 +495,16 @@ func intraTokenPhone(token string) bool {
 		}
 		end := start
 		digits := 0
-		tooLong := false
 		for end < len(token) && phoneByte(token[end]) {
 			if token[end] >= '0' && token[end] <= '9' {
 				digits++
-				if digits > 15 {
-					break
-				}
 			}
 			end++
-			if end-start > maxPhoneScanLength {
-				tooLong = true
-				break
-			}
 		}
-		if tooLong {
+		// A formatted run with too many digits is one overlong number, not
+		// several phones starting at each separator.
+		if digits > 15 || end-start > maxPhoneScanLength {
+			start = end - 1
 			continue
 		}
 		candidate := strings.TrimRight(token[start:end], " .-()")

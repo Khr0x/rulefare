@@ -19,6 +19,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"booking:42",
 		"A",
 		"pedido-5551234567X",
+		"pedido_1234-5678-9012-3456",
 		strings.Repeat("a", maxOpaqueRefLength),
 	}
 	for _, raw := range valid {
@@ -114,6 +115,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with label and extension", value: "tel:5551234567:ext", want: []PIIKind{PIIPhone}},
 		{name: "phone with label and split extension", value: "Tel:+690 3101:ext", want: []PIIKind{PIIPhone}},
 		{name: "phone with numeric extension", value: "Tel:+690 3101:ext123", want: []PIIKind{PIIPhone}},
+		{name: "phone with numeric-only extension", value: "Tel:+690 3101:123", want: []PIIKind{PIIPhone}},
 		{name: "phone with numeric extension and trailing dot", value: "Tel:+690 3101:ext123.", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension", value: "22123456x123", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension and trailing dot", value: "22123456x123.", want: []PIIKind{PIIPhone}},
@@ -151,6 +153,8 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "invalid iban checksum", value: "ES00 2100 0418 4502 0005 1332"},
 		{name: "punctuation only", value: strings.Repeat("! ", 100)},
 		{name: "sixteen digit run", value: "1234567890123456"},
+		{name: "formatted sixteen digit run", value: "pedido_1234-5678-9012-3456"},
+		{name: "long separator run", value: strings.Repeat("1-", 2000)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := valuePIIKinds(tt.value)
