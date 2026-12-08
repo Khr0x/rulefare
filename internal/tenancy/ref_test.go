@@ -20,6 +20,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"A",
 		"pedido-5551234567X",
 		"pedido_1234-5678-9012-3456",
+		"1234.5678.90123456",
 		strings.Repeat("a", maxOpaqueRefLength),
 	}
 	for _, raw := range valid {
@@ -205,6 +206,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "punctuation only", value: strings.Repeat("! ", 100)},
 		{name: "sixteen digit run", value: "1234567890123456"},
 		{name: "formatted sixteen digit run", value: "pedido_1234-5678-9012-3456"},
+		{name: "dotted sixteen digit identifier", value: "1234.5678.90123456"},
 		{name: "long separator run", value: strings.Repeat("1-", 2000)},
 		{name: "long dotted numeric run", value: strings.Repeat("1.", 2000)},
 		{name: "long alphabetic suffix run", value: "A" + strings.Repeat("-AA", 2000)},

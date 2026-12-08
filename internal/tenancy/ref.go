@@ -361,6 +361,7 @@ func splitPhoneParts(token string, allowFormatted bool) []string {
 	start := 0
 	letters := false
 	digits := 0
+	dots := 0
 	for i := 0; i < len(token); i++ {
 		c := token[i]
 		sep := c == ':' || c == '='
@@ -369,9 +370,8 @@ func splitPhoneParts(token string, allowFormatted bool) []string {
 			sep = r == '+' || unicode.IsLetter(r)
 			if unicode.IsDigit(r) {
 				sep = letters && digits >= 8
-				if !sep && digits > 0 {
-					suffix := strings.TrimRight(token[i+1:], ".- ")
-					suffixDigits, suffixDot := phoneDigitRun(suffix)
+				if !sep && digits > 0 && (allowFormatted || dots == 0) {
+					suffixDigits, suffixDot := phoneDigitRun(token[i+1:])
 					sep = suffixDigits >= 8 && suffixDigits <= 15 && (!suffixDot || allowFormatted)
 				}
 			}
@@ -381,6 +381,9 @@ func splitPhoneParts(token string, allowFormatted bool) []string {
 				parts = append(parts, token[start:i])
 			}
 			start = i + 1
+		}
+		if c == '.' {
+			dots++
 		}
 		if c >= '0' && c <= '9' {
 			digits++
@@ -396,8 +399,9 @@ func splitPhoneParts(token string, allowFormatted bool) []string {
 
 // phoneDigitRun counts digits in a phone-formatted run and reports whether it
 // contains an internal dot.
-func phoneDigitRun(s string) (digits int, dot bool) {
+func phoneDigitRun(s string) (digits int, internalDot bool) {
 	runes := 0
+	dotPending := false
 	for len(s) > 0 && runes < maxPhoneScanLength {
 		r, size := utf8.DecodeRuneInString(s)
 		if !phoneRune(r) {
@@ -405,14 +409,17 @@ func phoneDigitRun(s string) (digits int, dot bool) {
 		}
 		if unicode.IsDigit(r) {
 			digits++
-		}
-		if r == '.' {
-			dot = true
+			if dotPending {
+				internalDot = true
+			}
+			dotPending = false
+		} else if r == '.' {
+			dotPending = true
 		}
 		s = s[size:]
 		runes++
 	}
-	return digits, dot
+	return digits, internalDot
 }
 
 func phoneToken(token string) string {
