@@ -153,6 +153,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "grouped iban and dotted phone", value: "ES91 2100 0418 4502 0005 1332.5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and colon phone", value: "ES91 2100 0418 4502 0005 1332:5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and labeled grouped phone", value: "ES91 2100 0418 4502 0005 1332:+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
+		{name: "grouped iban and dotted grouped phone", value: "ES91 2100 0418 4502 0005 1332.+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and equals grouped phone", value: "ES91 2100 0418 4502 0005 1332=+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "spaced iban after label", value: "pago:ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
 		{name: "lowercase spaced iban", value: "es91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
