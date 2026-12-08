@@ -90,10 +90,39 @@ var (
 	uuidSearchRe = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
 	ibanScanRe   = regexp.MustCompile(`[A-Z]{2}\d{2}[A-Z0-9]{11,32}`)
 	ibanShapeRe  = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
+	ibanPrefixRe = regexp.MustCompile(`^[A-Z]{2}\d{2}$`)
 	safeFieldRe  = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
 )
 
 const dniLetters = "TRWAGMYFPDXBNJZSQVHLCKE"
+
+// ibanLengths maps ISO country codes to their official IBAN length. The phone
+// detector uses it to delimit an IBAN with an invalid checksum without
+// swallowing a phone written next to it.
+var ibanLengths = map[string]int{
+	"AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28,
+	"BA": 20, "BE": 16, "BG": 22, "BH": 22, "BR": 29, "BY": 28,
+	"CH": 21, "CR": 22, "CY": 28, "CZ": 24,
+	"DE": 22, "DK": 18, "DO": 28,
+	"EE": 20, "EG": 29, "ES": 24,
+	"FI": 18, "FO": 18, "FR": 27,
+	"GB": 22, "GE": 22, "GI": 23, "GL": 18, "GR": 27, "GT": 28,
+	"HR": 21, "HU": 28,
+	"IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27,
+	"JO": 30,
+	"KW": 30, "KZ": 20,
+	"LB": 28, "LC": 32, "LI": 21, "LT": 20, "LU": 20, "LV": 21,
+	"MC": 27, "MD": 24, "ME": 22, "MK": 19, "MR": 27, "MT": 31, "MU": 30,
+	"NL": 18, "NO": 15,
+	"PK": 24, "PL": 28, "PS": 29, "PT": 25,
+	"QA": 29,
+	"RO": 24, "RS": 22,
+	"SA": 24, "SC": 31, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "ST": 25, "SV": 28,
+	"TL": 23, "TN": 24, "TR": 26,
+	"UA": 29,
+	"VA": 22, "VG": 24,
+	"XK": 20,
+}
 
 var sensitiveFields = map[string]PIIKind{
 	"email": PIIEmail, "mail": PIIEmail, "correo": PIIEmail,
@@ -114,7 +143,8 @@ var sensitiveFields = map[string]PIIKind{
 
 // DetectPII scans metadata fields and values for possible personal data. It
 // is a heuristic for warning mode: it never rejects the metadata and never
-// mutates it. Results are deduplicated and sorted for deterministic logs.
+// mutates it. Results are deduplicated by original field and sorted for
+// deterministic logs; PII field names are redacted in the returned findings.
 func DetectPII(metadata map[string]string) []PIIFinding {
 	if len(metadata) == 0 {
 		return nil
@@ -128,11 +158,14 @@ func DetectPII(metadata map[string]string) []PIIFinding {
 	var findings []PIIFinding
 	seen := map[PIIFinding]bool{}
 	add := func(field string, kind PIIKind) {
-		finding := PIIFinding{Field: publicField(field), Kind: kind}
-		if !seen[finding] {
-			seen[finding] = true
-			findings = append(findings, finding)
+		// Deduplicate by the original field: two different PII keys must
+		// produce two warnings even though both are redacted in the output.
+		key := PIIFinding{Field: field, Kind: kind}
+		if seen[key] {
+			return
 		}
+		seen[key] = true
+		findings = append(findings, PIIFinding{Field: publicField(field), Kind: kind})
 	}
 	for _, field := range fields {
 		// A field name can itself be personal data (for example an email
@@ -232,11 +265,12 @@ func valuePIIKinds(value string) []PIIKind {
 }
 
 // hasPhoneOutsideIBAN finds phone numbers in the value without mistaking the
-// digit groups of an IBAN for a phone. UUIDs are masked, IBAN token ranges
-// are masked exactly (not any IBAN-shaped window once a valid IBAN exists),
-// and phones are checked inside tokens and across up to six tokens.
+// digit groups of an IBAN for a phone. UUIDs are replaced by a neutral letter
+// so their groups cannot form a candidate, valid IBANs are masked exactly,
+// invalid IBANs are masked up to their country length, and phones are checked
+// inside tokens and across up to six tokens.
 func hasPhoneOutsideIBAN(value string) bool {
-	value = strings.ToUpper(maskUUIDs(value))
+	value = maskUUIDs(strings.ToUpper(value))
 	if phoneFormatted(value) {
 		return true
 	}
@@ -244,54 +278,12 @@ func hasPhoneOutsideIBAN(value string) bool {
 	phoneTokens := make([]string, len(raw))
 	ibanTokens := make([]string, len(raw))
 	for i, token := range raw {
-		phoneTokens[i] = strings.Trim(token, `()[]{}<>,;!?'"`)
+		phoneTokens[i] = phoneToken(token)
 		ibanTokens[i] = stripIBANLabel(strings.Trim(token, `()[]{}<>,;:!?'"`))
 	}
 	masked := make([]bool, len(raw))
-	validFound := false
-	for i := 0; i < len(ibanTokens); i++ {
-		for j := i + 1; j <= len(ibanTokens); j++ {
-			candidate := strings.Join(ibanTokens[i:j], "")
-			if len(candidate) > 34 {
-				break
-			}
-			if validIBAN(candidate) {
-				for k := i; k < j; k++ {
-					masked[k] = true
-				}
-				validFound = true
-			}
-		}
-	}
-	if !validFound {
-		// No valid account number: mask IBAN-shaped windows so their digit
-		// groups are not reported as phones, unless the window also contains
-		// a token that is itself a phone (invalid IBAN next to a phone).
-		for i := 0; i < len(ibanTokens); i++ {
-			for j := i + 1; j <= len(ibanTokens); j++ {
-				candidate := strings.Join(ibanTokens[i:j], "")
-				if len(candidate) > 34 {
-					break
-				}
-				if !ibanShapeRe.MatchString(candidate) {
-					continue
-				}
-				hasPhoneToken := false
-				for k := i; k < j; k++ {
-					if intraTokenPhone(phoneTokens[k]) {
-						hasPhoneToken = true
-						break
-					}
-				}
-				if hasPhoneToken {
-					continue
-				}
-				for k := i; k < j; k++ {
-					masked[k] = true
-				}
-			}
-		}
-	}
+	maskValidIBANs(ibanTokens, masked)
+	maskInvalidIBANsByLength(ibanTokens, masked)
 	for i := range phoneTokens {
 		if masked[i] || phoneTokens[i] == "" {
 			continue
@@ -311,10 +303,66 @@ func hasPhoneOutsideIBAN(value string) bool {
 	return false
 }
 
+// phoneToken trims surrounding punctuation and removes a glued label such as
+// Tel: or telefono= when the label has letters. Dots and dashes are kept
+// because they are part of phone formats.
+func phoneToken(token string) string {
+	token = strings.Trim(token, `()[]{}<>,;!?'"`)
+	if i := strings.LastIndexAny(token, ":="); i > 0 && i+1 < len(token) {
+		if strings.ContainsAny(token[:i], "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+			token = token[i+1:]
+		}
+	}
+	return token
+}
+
 func maskUUIDs(value string) string {
-	return uuidSearchRe.ReplaceAllStringFunc(value, func(match string) string {
-		return strings.Repeat(" ", len(match))
-	})
+	return uuidSearchRe.ReplaceAllString(value, "X")
+}
+
+func maskValidIBANs(tokens []string, masked []bool) {
+	for i := 0; i < len(tokens); i++ {
+		for j := i + 1; j <= len(tokens); j++ {
+			candidate := strings.Join(tokens[i:j], "")
+			if len(candidate) > 34 {
+				break
+			}
+			if validIBAN(candidate) {
+				for k := i; k < j; k++ {
+					masked[k] = true
+				}
+			}
+		}
+	}
+}
+
+// maskInvalidIBANsByLength masks an IBAN-shaped sequence whose checksum does
+// not validate, using the official length of its country. It stops at the
+// exact account length so a neighbouring phone is not hidden.
+func maskInvalidIBANsByLength(tokens []string, masked []bool) {
+	for i := 0; i < len(tokens); i++ {
+		token := tokens[i]
+		if len(token) < 4 || !ibanPrefixRe.MatchString(token[:4]) {
+			continue
+		}
+		length, ok := ibanLengths[token[:2]]
+		if !ok {
+			continue
+		}
+		joined := ""
+		for j := i; j < len(tokens); j++ {
+			joined += tokens[j]
+			if len(joined) < length {
+				continue
+			}
+			if len(joined) == length && ibanShapeRe.MatchString(joined) && !validIBAN(joined) {
+				for k := i; k <= j; k++ {
+					masked[k] = true
+				}
+			}
+			break
+		}
+	}
 }
 
 func stripIBANLabel(token string) string {
@@ -339,7 +387,8 @@ func normalizedIBANTokens(value string) []string {
 }
 
 // intraTokenPhone scans a token such as pedido42-5551234567, starting a
-// candidate after any non-alphanumeric boundary.
+// candidate after any non-alphanumeric boundary and requiring one on the
+// right too, so pedido-5551234567X is an alphanumeric reference, not a phone.
 func intraTokenPhone(token string) bool {
 	for start := 0; start < len(token); start++ {
 		c := token[start]
@@ -352,6 +401,9 @@ func intraTokenPhone(token string) bool {
 		end := start
 		for end < len(token) && phoneByte(token[end]) {
 			end++
+		}
+		if end < len(token) && isWordByte(token[end]) {
+			continue
 		}
 		candidate := strings.TrimRight(token[start:end], " .-()")
 		if phoneFormatted(candidate) {
