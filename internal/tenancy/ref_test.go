@@ -52,6 +52,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"22123456x123",
 		"5551234567-2026-12-08",
 		"pedido_5551234567-2026-12-08",
+		"pedido_5551234567-2026-12-08_rev",
 		"22123456x123.",
 		"22123456x123...",
 		"22123456x123...MXN",
@@ -188,6 +189,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with glued label and following date", value: "tel22123456 2026-12-08", want: []PIIKind{PIIPhone}},
 		{name: "phone before glued date", value: "5551234567-2026-12-08", want: []PIIKind{PIIPhone}},
 		{name: "phone after reference prefix and glued date", value: "pedido_5551234567-2026-12-08", want: []PIIKind{PIIPhone}},
+		{name: "phone after reference prefix and dated suffix", value: "pedido_5551234567-2026-12-08_rev", want: []PIIKind{PIIPhone}},
 		{name: "label inside alphanumeric reference", value: "ORD1TEL22123456"},
 		{name: "label inside letters reference", value: "ORDATEL22123456"},
 		{name: "phone with underscore label and glued word", value: "nota_tel.22123456nota", want: []PIIKind{PIIPhone}},
@@ -252,6 +254,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "dashed iban and phone", value: "ES91-2100-0418-4502-0005-1332-5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "dashed iban and segmented phone", value: "ES91-2100-0418-4502-0005-1332-555-123-4567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "dashed iban and spaced international phone", value: "ES91-2100-0418-4502-0005-1332-+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
+		{name: "spaced international phone before dashed iban", value: "+690 3101-ES91-2100-0418-4502-0005-1332", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "dashed iban and glued date", value: "ES91-2100-0418-4502-0005-1332-2026-12-08", want: []PIIKind{PIIBankAccount}},
 		{name: "invalid iban with word and phone", value: "ES00 referencia 5551234567", want: []PIIKind{PIIPhone}},
 		{name: "invalid iban with short words and phone", value: "ES00 dato ref 5551234567890", want: []PIIKind{PIIPhone}},
@@ -415,35 +418,36 @@ func TestWarnPIIRedactsPhoneFieldNames(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	metadata := map[string]string{
-		"555.123.4567.MXN":             "ana@example.com",
-		"contacto_22123456":            "ana@example.com",
-		"22123456x123":                 "ana@example.com",
-		"22123456x123.":                "ana@example.com",
-		"22123456x123...":              "ana@example.com",
-		"22123456x123...MXN":           "ana@example.com",
-		"22123456x123.-":               "ana@example.com",
-		"22123456x123-MXN":             "ana@example.com",
-		"22123456x123,-":               "ana@example.com",
-		"22123456x123.ext123":          "ana@example.com",
-		"22123456x123ext123":           "ana@example.com",
-		"22123456x123.éxt123":          "ana@example.com",
-		"tel.22123456.12":              "ana@example.com",
-		"22123456ext123":               "ana@example.com",
-		"tel.22123456ext123nota":       "ana@example.com",
-		"tel.22123456nota":             "ana@example.com",
-		"nota_tel.22123456nota":        "ana@example.com",
-		"nota-tel.22123456nota":        "ana@example.com",
-		"tel22123456":                  "ana@example.com",
-		"5551234567-2026-12-08":        "ana@example.com",
-		"pedido_5551234567-2026-12-08": "ana@example.com",
-		"contacto_22123456:ext123":     "ana@example.com",
+		"555.123.4567.MXN":                 "ana@example.com",
+		"contacto_22123456":                "ana@example.com",
+		"22123456x123":                     "ana@example.com",
+		"22123456x123.":                    "ana@example.com",
+		"22123456x123...":                  "ana@example.com",
+		"22123456x123...MXN":               "ana@example.com",
+		"22123456x123.-":                   "ana@example.com",
+		"22123456x123-MXN":                 "ana@example.com",
+		"22123456x123,-":                   "ana@example.com",
+		"22123456x123.ext123":              "ana@example.com",
+		"22123456x123ext123":               "ana@example.com",
+		"22123456x123.éxt123":              "ana@example.com",
+		"tel.22123456.12":                  "ana@example.com",
+		"22123456ext123":                   "ana@example.com",
+		"tel.22123456ext123nota":           "ana@example.com",
+		"tel.22123456nota":                 "ana@example.com",
+		"nota_tel.22123456nota":            "ana@example.com",
+		"nota-tel.22123456nota":            "ana@example.com",
+		"tel22123456":                      "ana@example.com",
+		"5551234567-2026-12-08":            "ana@example.com",
+		"pedido_5551234567-2026-12-08":     "ana@example.com",
+		"pedido_5551234567-2026-12-08_rev": "ana@example.com",
+		"contacto_22123456:ext123":         "ana@example.com",
 	}
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 44 {
+	if len(findings) != 46 {
 		t.Fatalf("WarnPII() = %v, want phone and email findings for every key", findings)
 	}
 	raw := logs.String()
-	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "22123456x123", "22123456x123.", "22123456x123...", "22123456x123...MXN", "22123456x123.-", "22123456x123-MXN", "22123456x123,-", "22123456x123.ext123", "22123456x123ext123", "22123456x123.éxt123", "tel.22123456.12", "22123456ext123", "tel.22123456ext123nota", "tel.22123456nota", "nota_tel.22123456nota", "nota-tel.22123456nota", "tel22123456", "5551234567-2026-12-08", "pedido_5551234567-2026-12-08", "contacto_22123456:ext123", "ana@example.com"} {
+	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "22123456x123", "22123456x123.", "22123456x123...", "22123456x123...MXN", "22123456x123.-", "22123456x123-MXN", "22123456x123,-", "22123456x123.ext123", "22123456x123ext123", "22123456x123.éxt123", "tel.22123456.12", "22123456ext123", "tel.22123456ext123nota", "tel.22123456nota", "nota_tel.22123456nota", "nota-tel.22123456nota", "tel22123456", "5551234567-2026-12-08", "pedido_5551234567-2026-12-08", "pedido_5551234567-2026-12-08_rev", "contacto_22123456:ext123", "ana@example.com"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains %q: %s", secret, raw)
 		}

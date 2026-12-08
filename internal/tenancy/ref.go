@@ -92,6 +92,7 @@ type PIIFinding struct {
 var (
 	emailRe        = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	dateRe         = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
+	dateSearchRe   = regexp.MustCompile(`\d{4}[-/]\d{1,2}[-/]\d{1,2}`)
 	numberRe       = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
 	dniRe          = regexp.MustCompile(`\d{8}[ -]?[A-Z]`)
 	nieRe          = regexp.MustCompile(`[XYZ]\d{7}[ -]?[A-Z]`)
@@ -382,48 +383,54 @@ func hasPhoneOutsideIBAN(value string) bool {
 			maskable[i] = true
 		}
 	}
-	trailing := make([][]string, len(raw))
-	for _, window := range windows {
-		last := ibanIndexes[window[1]-1]
-		for k := window[1]; k < len(ibanTokens) && ibanIndexes[k] == last; k++ {
-			trailing[last] = append(trailing[last], ibanTokens[k])
-		}
-	}
 	var phoneTokens []string
 	var phoneIndexes []int
 	for i, token := range raw {
-		allowFormatted := validGroups[i]
-		for _, part := range splitPhoneParts(token, allowFormatted) {
-			part = phoneToken(part)
-			if part != "" {
-				phoneTokens = append(phoneTokens, part)
-				phoneIndexes = append(phoneIndexes, i)
+		if !validGroups[i] {
+			for _, part := range splitPhoneParts(token, false) {
+				part = phoneToken(part)
+				if part != "" {
+					phoneTokens = append(phoneTokens, part)
+					phoneIndexes = append(phoneIndexes, i)
+				}
 			}
-		}
-		if len(trailing[i]) == 0 {
 			continue
 		}
-		joinedTrailing := strings.Join(trailing[i], "-")
-		if dateRe.MatchString(joinedTrailing) {
-			continue
-		}
-		// Keep the tail in raw-token order so a short international prefix
-		// (+690) can join the next group (3101) in the cross-token scan.
-		if p := phoneToken(joinedTrailing); p != "" && phoneFormatted(p) {
+		// A token that contains a valid IBAN window contributes only its
+		// contiguous non-window groups, in original order, so a phone glued
+		// before or after the account can join a neighbouring group.
+		var group []string
+		flush := func() {
+			if len(group) == 0 {
+				return
+			}
+			joined := strings.Join(group, "-")
+			group = nil
+			if dateRe.MatchString(joined) {
+				return
+			}
+			p := phoneToken(joined)
+			digits := 0
+			for _, r := range p {
+				if unicode.IsDigit(r) {
+					digits++
+				}
+			}
+			if p == "" || digits == 0 || digits > 15 {
+				return
+			}
 			phoneTokens = append(phoneTokens, p)
 			phoneIndexes = append(phoneIndexes, i)
 			maskable[i] = false
-			continue
 		}
-		for _, part := range trailing[i] {
-			p := phoneToken(part)
-			if p == "" || strings.IndexFunc(p, unicode.IsDigit) < 0 {
+		for _, part := range partsByRaw[i] {
+			if part.inWindow {
+				flush()
 				continue
 			}
-			phoneTokens = append(phoneTokens, p)
-			phoneIndexes = append(phoneIndexes, i)
-			maskable[i] = false
+			group = append(group, part.text)
 		}
+		flush()
 	}
 	masked := make([]bool, len(raw))
 	maskValidIBANs(windows, ibanIndexes, maskable, masked)
@@ -863,15 +870,24 @@ func intraTokenPhone(token string) bool {
 }
 
 // leadingPhoneBeforeDate accepts a phone followed by a date glued with a
-// dash, which would otherwise form an overlong numeric run. The phone is
-// bounded inside the token so a reference prefix cannot hide the number or
-// turn the whole key into the candidate.
+// dash, which would otherwise form an overlong numeric run. The date may be
+// followed by a reference suffix and the phone is bounded inside the token so
+// a reference prefix cannot hide the number or turn the whole key into the
+// candidate.
 func leadingPhoneBeforeDate(token string) bool {
-	for i := len(token) - 1; i > 0; i-- {
-		if token[i] == '-' && dateRe.MatchString(token[i+1:]) {
-			if trailingPhoneCandidate(token[:i]) {
-				return true
+	for _, loc := range dateSearchRe.FindAllStringIndex(token, -1) {
+		start := loc[0]
+		if start == 0 || token[start-1] != '-' {
+			continue
+		}
+		if end := loc[1]; end < len(token) {
+			r, _ := utf8.DecodeRuneInString(token[end:])
+			if unicode.IsDigit(r) {
+				continue
 			}
+		}
+		if trailingPhoneCandidate(token[:start-1]) {
+			return true
 		}
 	}
 	return false
