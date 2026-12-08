@@ -152,6 +152,8 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with underscore label and glued word", value: "nota_tel.22123456nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with hyphen label and glued word", value: "nota-tel.22123456nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with parenthesized label and glued word", value: "(tel.22123456nota)", want: []PIIKind{PIIPhone}},
+		{name: "phone with label and parenthesized prefix", value: "tel.(555)123-4567nota", want: []PIIKind{PIIPhone}},
+		{name: "phone with label and unicode digits", value: "tel.٢٢١٢٣٤٥٦nota", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension and multiple trailing dots", value: "22123456x123...", want: []PIIKind{PIIPhone}},
 		{name: "phone with x extension, dots and currency", value: "22123456x123...MXN", want: []PIIKind{PIIPhone}},
 		{name: "phone before labeled extension", value: "contacto_22123456:ext123", want: []PIIKind{PIIPhone}},
