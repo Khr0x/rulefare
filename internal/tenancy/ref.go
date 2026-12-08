@@ -314,6 +314,28 @@ func hasPhoneOutsideIBAN(value string) bool {
 	}
 	windows := validIBANWindows(ibanTokens)
 	validGroups := validIBANGroupIndexes(windows, ibanIndexes)
+	inWindow := make([]bool, len(ibanTokens))
+	for _, window := range windows {
+		for k := window[0]; k < window[1]; k++ {
+			inWindow[k] = true
+		}
+	}
+	partCount := make([]int, len(raw))
+	allInWindow := make([]bool, len(raw))
+	for i := range allInWindow {
+		allInWindow[i] = true
+	}
+	for k, idx := range ibanIndexes {
+		partCount[idx]++
+		if !inWindow[k] {
+			allInWindow[idx] = false
+		}
+	}
+	for i := range raw {
+		if partCount[i] > 0 && allInWindow[i] {
+			maskable[i] = true
+		}
+	}
 	var phoneTokens []string
 	var phoneIndexes []int
 	for i, token := range raw {
@@ -535,7 +557,7 @@ func trimCurrencySuffix(token string) string {
 // characters.
 func splitIBANTokens(token string) []string {
 	return strings.FieldsFunc(token, func(r rune) bool {
-		return r == ':' || r == '=' || r == '.'
+		return r == ':' || r == '=' || r == '.' || r == '-'
 	})
 }
 
@@ -547,7 +569,7 @@ func maskableIBANToken(trimmed, ibanToken string) bool {
 	if ibanToken == trimmed {
 		return true
 	}
-	if i := strings.LastIndexAny(trimmed, ":=."); i > 0 {
+	if i := strings.LastIndexAny(trimmed, ":=.-"); i > 0 {
 		return !strings.ContainsAny(trimmed[:i], "0123456789")
 	}
 	return true

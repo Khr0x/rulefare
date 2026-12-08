@@ -68,6 +68,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"tel22123456",
 		"contacto_22123456:ext123",
 		"ES9121000418450200051332",
+		"ES91-2100-0418-4502-0005-1332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
 	}
 	for _, raw := range invalid {
@@ -215,6 +216,8 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "invalid dni letter", value: "12345678A"},
 		{name: "invalid iban checksum", value: "ES00 2100 0418 4502 0005 1332"},
 		{name: "grouped iban with twelve digit group", value: "ES91 210004184502 00051332", want: []PIIKind{PIIBankAccount}},
+		{name: "dotted grouped iban", value: "ES91 210004184502.00051332", want: []PIIKind{PIIBankAccount}},
+		{name: "dashed iban", value: "ES91-2100-0418-4502-0005-1332", want: []PIIKind{PIIBankAccount}},
 		{name: "punctuation only", value: strings.Repeat("! ", 100)},
 		{name: "sixteen digit run", value: "1234567890123456"},
 		{name: "formatted sixteen digit run", value: "pedido_1234-5678-9012-3456"},
