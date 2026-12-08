@@ -324,16 +324,24 @@ func hasPhoneOutsideIBAN(value string) bool {
 	for _, idx := range ibanIndexes {
 		partCount[idx]++
 	}
+	type rawIBANPart struct {
+		text     string
+		inWindow bool
+	}
+	partsByRaw := make([][]rawIBANPart, len(raw))
+	for k, idx := range ibanIndexes {
+		partsByRaw[idx] = append(partsByRaw[idx], rawIBANPart{ibanTokens[k], inWindow[k]})
+	}
 	for i := range raw {
-		if partCount[i] == 0 {
+		if len(partsByRaw[i]) == 0 {
 			continue
 		}
 		allWindowOrLetters := true
-		for k, idx := range ibanIndexes {
-			if idx != i || inWindow[k] {
+		for _, part := range partsByRaw[i] {
+			if part.inWindow {
 				continue
 			}
-			if strings.IndexFunc(ibanTokens[k], unicode.IsDigit) >= 0 {
+			if strings.IndexFunc(part.text, unicode.IsDigit) >= 0 {
 				allWindowOrLetters = false
 				break
 			}
@@ -362,6 +370,15 @@ func hasPhoneOutsideIBAN(value string) bool {
 		}
 	}
 	for i := range raw {
+		if len(trailing[i]) == 0 {
+			continue
+		}
+		if p := phoneToken(strings.Join(trailing[i], "-")); p != "" && phoneFormatted(p) {
+			phoneTokens = append(phoneTokens, p)
+			phoneIndexes = append(phoneIndexes, i)
+			maskable[i] = false
+			continue
+		}
 		for _, part := range trailing[i] {
 			p := phoneToken(part)
 			if p != "" && phoneFormatted(p) {
@@ -673,22 +690,18 @@ func maskInvalidIBANsByLength(tokens []string, indexes []int, maskable, masked [
 	}
 }
 
-// validIBANGroup accepts a numeric group of any length or a short
-// alphanumeric IBAN group, rejecting prose between an IBAN prefix and a phone.
+// validIBANGroup accepts a numeric group; words between an IBAN prefix and a
+// phone must not be concatenated into the account.
 func validIBANGroup(token string) bool {
 	if token == "" {
 		return false
 	}
-	digits := true
 	for _, r := range token {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+		if !unicode.IsDigit(r) {
 			return false
 		}
-		if !unicode.IsDigit(r) {
-			digits = false
-		}
 	}
-	return digits || len(token) <= 4
+	return true
 }
 
 func normalizedIBANTokens(value string) []string {
@@ -710,6 +723,9 @@ func normalizedIBANTokens(value string) []string {
 // right too, so pedido-5551234567X is an alphanumeric reference, not a phone.
 // It works on runes so Unicode digits are recognized too.
 func intraTokenPhone(token string) bool {
+	if leadingPhoneBeforeDate(token) {
+		return true
+	}
 	for start := 0; start < len(token); {
 		r, size := utf8.DecodeRuneInString(token[start:])
 		if r != '+' && !unicode.IsDigit(r) {
@@ -756,6 +772,19 @@ func intraTokenPhone(token string) bool {
 			return true
 		}
 		start += size
+	}
+	return false
+}
+
+// leadingPhoneBeforeDate accepts a phone followed by a date glued with a
+// dash, which would otherwise form an overlong numeric run.
+func leadingPhoneBeforeDate(token string) bool {
+	for i := len(token) - 1; i > 0; i-- {
+		if token[i] == '-' && dateRe.MatchString(token[i+1:]) {
+			if phoneFormatted(token[:i]) {
+				return true
+			}
+		}
 	}
 	return false
 }
