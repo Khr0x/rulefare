@@ -292,6 +292,7 @@ func hasPhoneOutsideIBAN(value string) bool {
 		return true
 	}
 	raw := strings.Fields(value)
+	hasIBAN := containsValidIBAN(value)
 	var phoneTokens []string
 	var phoneIndexes []int
 	var ibanTokens []string
@@ -301,7 +302,7 @@ func hasPhoneOutsideIBAN(value string) bool {
 		maskable[i] = true
 	}
 	for i, token := range raw {
-		for _, part := range splitPhoneParts(token) {
+		for _, part := range splitPhoneParts(token, hasIBAN) {
 			part = phoneToken(part)
 			if part != "" {
 				phoneTokens = append(phoneTokens, part)
@@ -355,7 +356,7 @@ func hasPhoneOutsideIBAN(value string) bool {
 // splitPhoneParts separates glued labels, extensions and a dotted country
 // code or label from a phone token. A dot is a separator before a plus sign
 // or a letter; formatted phones such as 555.123.4567 stay together.
-func splitPhoneParts(token string) []string {
+func splitPhoneParts(token string, allowFormatted bool) []string {
 	var parts []string
 	start := 0
 	letters := false
@@ -369,8 +370,9 @@ func splitPhoneParts(token string) []string {
 			if unicode.IsDigit(r) {
 				sep = letters && digits >= 8
 				if !sep && digits > 0 {
-					suffixDigits, suffixDot := phoneDigitRun(token[i+1:])
-					sep = !suffixDot && suffixDigits >= 8 && suffixDigits <= 15
+					suffix := strings.TrimRight(token[i+1:], ".- ")
+					suffixDigits, suffixDot := phoneDigitRun(suffix)
+					sep = suffixDigits >= 8 && suffixDigits <= 15 && (!suffixDot || allowFormatted)
 				}
 			}
 		}
@@ -395,7 +397,8 @@ func splitPhoneParts(token string) []string {
 // phoneDigitRun counts digits in a phone-formatted run and reports whether it
 // contains an internal dot.
 func phoneDigitRun(s string) (digits int, dot bool) {
-	for len(s) > 0 {
+	runes := 0
+	for len(s) > 0 && runes < maxPhoneScanLength {
 		r, size := utf8.DecodeRuneInString(s)
 		if !phoneRune(r) {
 			break
@@ -407,6 +410,7 @@ func phoneDigitRun(s string) (digits int, dot bool) {
 			dot = true
 		}
 		s = s[size:]
+		runes++
 	}
 	return digits, dot
 }
