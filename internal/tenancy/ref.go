@@ -564,47 +564,58 @@ func normalizedIBANTokens(value string) []string {
 // intraTokenPhone scans a token such as pedido42-5551234567, starting a
 // candidate after any non-alphanumeric boundary and requiring one on the
 // right too, so pedido-5551234567X is an alphanumeric reference, not a phone.
+// It works on runes so Unicode digits are recognized too.
 func intraTokenPhone(token string) bool {
-	for start := 0; start < len(token); start++ {
-		c := token[start]
-		if c != '+' && (c < '0' || c > '9') {
+	for start := 0; start < len(token); {
+		r, size := utf8.DecodeRuneInString(token[start:])
+		if r != '+' && !unicode.IsDigit(r) {
+			start += size
 			continue
 		}
-		if start > 0 && isWordByte(token[start-1]) {
-			continue
+		if start > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(token[:start])
+			if unicode.IsLetter(prev) || unicode.IsDigit(prev) {
+				start += size
+				continue
+			}
 		}
 		end := start
 		digits := 0
-		for end < len(token) && phoneByte(token[end]) {
-			if token[end] >= '0' && token[end] <= '9' {
+		for end < len(token) {
+			r2, runeSize := utf8.DecodeRuneInString(token[end:])
+			if !phoneRune(r2) {
+				break
+			}
+			if unicode.IsDigit(r2) {
 				digits++
 			}
-			end++
+			end += runeSize
 		}
 		// A formatted run with too many digits is one overlong number, not
 		// several phones starting at each separator.
 		if digits > 15 || end-start > maxPhoneScanLength {
-			start = end - 1
+			start = end
 			continue
 		}
 		candidate := strings.TrimRight(token[start:end], " .-()")
-		end = start + len(candidate)
-		if end < len(token) && isWordByte(token[end]) {
-			continue
+		candidateEnd := start + len(candidate)
+		if candidateEnd < len(token) {
+			next, _ := utf8.DecodeRuneInString(token[candidateEnd:])
+			if unicode.IsLetter(next) || unicode.IsDigit(next) {
+				start += size
+				continue
+			}
 		}
 		if phoneFormatted(candidate) {
 			return true
 		}
+		start += size
 	}
 	return false
 }
 
-func isWordByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-}
-
-func phoneByte(b byte) bool {
-	return (b >= '0' && b <= '9') || b == '+' || b == ' ' || b == '-' || b == '.' || b == '(' || b == ')'
+func phoneRune(r rune) bool {
+	return unicode.IsDigit(r) || r == '+' || r == ' ' || r == '-' || r == '.' || r == '(' || r == ')'
 }
 
 func phoneFormatted(value string) bool {
