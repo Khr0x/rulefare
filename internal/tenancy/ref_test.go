@@ -41,6 +41,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"pedido42_5551234567",
 		"pedido42-5551234567",
 		"555.123.4567.MXN",
+		"tel:5551234567:ext",
 		"ES9121000418450200051332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
 	}
@@ -97,10 +98,12 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone compact international", value: "+6903101", want: []PIIKind{PIIPhone}},
 		{name: "phone in a note", value: "Llamar al +52 55 1234 5678, gracias", want: []PIIKind{PIIPhone}},
 		{name: "phone with dots in a note", value: "Llamar al 555.123.4567", want: []PIIKind{PIIPhone}},
+		{name: "phone with dots and currency suffix in a note", value: "Llamar al 555 123 4567.MXN", want: []PIIKind{PIIPhone}},
 		{name: "phone after letters", value: "pedido42-5551234567", want: []PIIKind{PIIPhone}},
 		{name: "phone with glued label", value: "Tel:+690 3101", want: []PIIKind{PIIPhone}},
 		{name: "phone with glued label and country code", value: "Tel:+52 55 1234 5678", want: []PIIKind{PIIPhone}},
 		{name: "phone before currency suffix", value: "555.123.4567.MXN", want: []PIIKind{PIIPhone}},
+		{name: "phone with label and extension", value: "tel:5551234567:ext", want: []PIIKind{PIIPhone}},
 		{name: "dni", value: "12345678Z", want: []PIIKind{PIINationalID}},
 		{name: "dni with hyphen", value: "12345678-Z", want: []PIIKind{PIINationalID}},
 		{name: "dni in a note", value: "Documento (12345678 Z)", want: []PIIKind{PIINationalID}},
@@ -128,6 +131,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "opaque reference", value: "cus_01H8XYZABCDEF"},
 		{name: "invalid dni letter", value: "12345678A"},
 		{name: "invalid iban checksum", value: "ES00 2100 0418 4502 0005 1332"},
+		{name: "punctuation only", value: strings.Repeat("! ", 100)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := valuePIIKinds(tt.value)

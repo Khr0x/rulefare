@@ -276,14 +276,19 @@ func hasPhoneOutsideIBAN(value string) bool {
 	}
 	raw := strings.Fields(value)
 	phoneTokens := make([]string, len(raw))
-	ibanTokens := make([]string, len(raw))
+	var ibanTokens []string
+	var ibanIndexes []int
 	for i, token := range raw {
 		phoneTokens[i] = phoneToken(token)
-		ibanTokens[i] = stripIBANLabel(strings.Trim(token, `()[]{}<>,;:!?'"`))
+		ibanToken := stripIBANLabel(strings.Trim(token, `()[]{}<>,;:!?'"`))
+		if ibanToken != "" {
+			ibanTokens = append(ibanTokens, ibanToken)
+			ibanIndexes = append(ibanIndexes, i)
+		}
 	}
 	masked := make([]bool, len(raw))
-	maskValidIBANs(ibanTokens, masked)
-	maskInvalidIBANsByLength(ibanTokens, masked)
+	maskValidIBANs(ibanTokens, ibanIndexes, masked)
+	maskInvalidIBANsByLength(ibanTokens, ibanIndexes, masked)
 	for i := range phoneTokens {
 		if masked[i] || phoneTokens[i] == "" {
 			continue
@@ -303,24 +308,44 @@ func hasPhoneOutsideIBAN(value string) bool {
 	return false
 }
 
-// phoneToken trims surrounding punctuation and removes a glued label such as
-// Tel: or telefono= when the label has letters. Dots and dashes are kept
-// because they are part of phone formats.
+// phoneToken trims surrounding punctuation, removes a glued label such as
+// Tel: or telefono= when the label has letters, and drops a trailing
+// currency-like suffix such as ".MXN" so a phone followed by a currency can
+// still be checked. Dots and dashes inside a phone are kept.
 func phoneToken(token string) string {
 	token = strings.Trim(token, `()[]{}<>,;!?'"`)
-	if i := strings.LastIndexAny(token, ":="); i > 0 && i+1 < len(token) {
+	if i := strings.IndexAny(token, ":="); i > 0 && i+1 < len(token) {
 		if strings.ContainsAny(token[:i], "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
 			token = token[i+1:]
 		}
 	}
-	return token
+	return trimLetterDotSuffix(token)
+}
+
+// trimLetterDotSuffix removes a trailing currency-like suffix such as ".MXN"
+// (two or more letters after the last dot). Amounts keep their decimal dot.
+func trimLetterDotSuffix(token string) string {
+	i := strings.LastIndexByte(token, '.')
+	if i < 0 || i+1 >= len(token) {
+		return token
+	}
+	suffix := token[i+1:]
+	if len(suffix) < 2 {
+		return token
+	}
+	for j := 0; j < len(suffix); j++ {
+		if suffix[j] < 'A' || suffix[j] > 'Z' {
+			return token
+		}
+	}
+	return token[:i]
 }
 
 func maskUUIDs(value string) string {
 	return uuidSearchRe.ReplaceAllString(value, "X")
 }
 
-func maskValidIBANs(tokens []string, masked []bool) {
+func maskValidIBANs(tokens []string, indexes []int, masked []bool) {
 	for i := 0; i < len(tokens); i++ {
 		for j := i + 1; j <= len(tokens); j++ {
 			candidate := strings.Join(tokens[i:j], "")
@@ -329,7 +354,7 @@ func maskValidIBANs(tokens []string, masked []bool) {
 			}
 			if validIBAN(candidate) {
 				for k := i; k < j; k++ {
-					masked[k] = true
+					masked[indexes[k]] = true
 				}
 			}
 		}
@@ -339,7 +364,7 @@ func maskValidIBANs(tokens []string, masked []bool) {
 // maskInvalidIBANsByLength masks an IBAN-shaped sequence whose checksum does
 // not validate, using the official length of its country. It stops at the
 // exact account length so a neighbouring phone is not hidden.
-func maskInvalidIBANsByLength(tokens []string, masked []bool) {
+func maskInvalidIBANsByLength(tokens []string, indexes []int, masked []bool) {
 	for i := 0; i < len(tokens); i++ {
 		token := tokens[i]
 		if len(token) < 4 || !ibanPrefixRe.MatchString(token[:4]) {
@@ -357,7 +382,7 @@ func maskInvalidIBANsByLength(tokens []string, masked []bool) {
 			}
 			if len(joined) == length && ibanShapeRe.MatchString(joined) && !validIBAN(joined) {
 				for k := i; k <= j; k++ {
-					masked[k] = true
+					masked[indexes[k]] = true
 				}
 			}
 			break
