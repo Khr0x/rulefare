@@ -320,6 +320,8 @@ func hasPhoneOutsideIBAN(value string) bool {
 // still be checked. Dots and dashes inside a phone are kept.
 func phoneToken(token string) string {
 	token = strings.Trim(token, `()[]{}<>,;!?'"`)
+	// A trailing dot is sentence punctuation, not part of an extension.
+	token = strings.TrimSuffix(token, ".")
 	if i := strings.IndexAny(token, ":="); i > 0 && i+1 < len(token) {
 		if strings.ContainsAny(token[:i], "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
 			token = token[i+1:]
