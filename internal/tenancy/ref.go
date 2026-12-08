@@ -137,6 +137,42 @@ var ibanLengths = map[string]int{
 	"XK": 20,
 }
 
+// ibanStructures maps each supported country to its official BBAN structure
+// as count/class pairs: n is a digit, a a letter and c either. It lets the
+// invalid-IBAN mask follow country formats with letter bank codes, such as
+// GB's 4!a6!n8!n, without concatenating prose or a neighbouring phone.
+var ibanStructures = map[string]string{
+	"AD": "4n4n12c", "AE": "3n16n", "AL": "8n16c", "AT": "5n11n",
+	"AZ": "4a20c",
+	"BA": "3n3n8n2n", "BE": "3n7n2n", "BG": "4a4n2n8c", "BH": "4a14c",
+	"BR": "8n5n10n1a1c", "BY": "4c4n16c",
+	"CH": "5n12c", "CR": "4n14n", "CY": "3n5n16c", "CZ": "4n16n",
+	"DE": "8n10n", "DK": "4n9n1n", "DO": "4c20n",
+	"EE": "2n14n", "EG": "4n4n17n", "ES": "4n4n1n1n10n",
+	"FI": "3n11n", "FO": "4n9n1n", "FR": "5n5n11c2n",
+	"GB": "4a6n8n", "GE": "2a16n", "GI": "4a15c", "GL": "4n9n1n",
+	"GR": "3n4n16c", "GT": "4c20c",
+	"HR": "7n10n", "HU": "3n4n1n15n1n",
+	"IE": "4a6n8n", "IL": "3n3n13n", "IQ": "4a3n12n", "IS": "4n2n6n10n",
+	"IT": "1a5n5n12c",
+	"JO": "4a4n18c",
+	"KW": "4a22c", "KZ": "3n13c",
+	"LB": "4n20c", "LC": "4a24c", "LI": "5n12c", "LT": "5n11n",
+	"LU": "3n13c", "LV": "4a13c",
+	"MC": "5n5n11c2n", "MD": "2c18c", "ME": "3n13n2n", "MK": "3n10c2n",
+	"MR": "5n5n11n2n", "MT": "4a5n18c", "MU": "4a2n2n12n3n3a",
+	"NL": "4a10n", "NO": "4n6n1n",
+	"PK": "4a16c", "PL": "8n16n", "PS": "4a21c", "PT": "4n4n11n2n",
+	"QA": "4a21c",
+	"RO": "4a16c", "RS": "3n13n2n",
+	"SA": "2n18c", "SC": "4a2n2n16n3a", "SE": "3n16n1n", "SI": "5n8n2n",
+	"SK": "4n6n10n", "SM": "1a5n5n12c", "ST": "4n4n11n2n", "SV": "4a20n",
+	"TL": "3n14n2n", "TN": "2n3n13n2n", "TR": "5n1n16c",
+	"UA": "6n19c",
+	"VA": "3n15n", "VG": "4a16n",
+	"XK": "4n10n2n",
+}
+
 var sensitiveFields = map[string]PIIKind{
 	"email": PIIEmail, "mail": PIIEmail, "correo": PIIEmail,
 	"correoelectronico": PIIEmail, "contactemail": PIIEmail,
@@ -280,8 +316,8 @@ func valuePIIKinds(value string) []PIIKind {
 // hasPhoneOutsideIBAN finds phone numbers in the value without mistaking the
 // digit groups of an IBAN for a phone. UUIDs are replaced by a neutral letter
 // so their groups cannot form a candidate, valid IBANs are masked exactly,
-// invalid IBANs are masked up to their country length, and phones are checked
-// inside tokens and across up to six tokens.
+// invalid IBANs are masked up to their country structure, and phones are
+// checked inside tokens and across up to six tokens.
 func hasPhoneOutsideIBAN(value string) bool {
 	value = maskUUIDs(strings.ToUpper(value))
 	value = colonSpaceRe.ReplaceAllString(value, "$1")
@@ -320,10 +356,6 @@ func hasPhoneOutsideIBAN(value string) bool {
 			inWindow[k] = true
 		}
 	}
-	partCount := make([]int, len(raw))
-	for _, idx := range ibanIndexes {
-		partCount[idx]++
-	}
 	type rawIBANPart struct {
 		text     string
 		inWindow bool
@@ -350,6 +382,13 @@ func hasPhoneOutsideIBAN(value string) bool {
 			maskable[i] = true
 		}
 	}
+	trailing := make([][]string, len(raw))
+	for _, window := range windows {
+		last := ibanIndexes[window[1]-1]
+		for k := window[1]; k < len(ibanTokens) && ibanIndexes[k] == last; k++ {
+			trailing[last] = append(trailing[last], ibanTokens[k])
+		}
+	}
 	var phoneTokens []string
 	var phoneIndexes []int
 	for i, token := range raw {
@@ -361,19 +400,16 @@ func hasPhoneOutsideIBAN(value string) bool {
 				phoneIndexes = append(phoneIndexes, i)
 			}
 		}
-	}
-	trailing := make([][]string, len(raw))
-	for _, window := range windows {
-		last := ibanIndexes[window[1]-1]
-		for k := window[1]; k < len(ibanTokens) && ibanIndexes[k] == last; k++ {
-			trailing[last] = append(trailing[last], ibanTokens[k])
-		}
-	}
-	for i := range raw {
 		if len(trailing[i]) == 0 {
 			continue
 		}
-		if p := phoneToken(strings.Join(trailing[i], "-")); p != "" && phoneFormatted(p) {
+		joinedTrailing := strings.Join(trailing[i], "-")
+		if dateRe.MatchString(joinedTrailing) {
+			continue
+		}
+		// Keep the tail in raw-token order so a short international prefix
+		// (+690) can join the next group (3101) in the cross-token scan.
+		if p := phoneToken(joinedTrailing); p != "" && phoneFormatted(p) {
 			phoneTokens = append(phoneTokens, p)
 			phoneIndexes = append(phoneIndexes, i)
 			maskable[i] = false
@@ -381,11 +417,12 @@ func hasPhoneOutsideIBAN(value string) bool {
 		}
 		for _, part := range trailing[i] {
 			p := phoneToken(part)
-			if p != "" && phoneFormatted(p) {
-				phoneTokens = append(phoneTokens, p)
-				phoneIndexes = append(phoneIndexes, i)
-				maskable[i] = false
+			if p == "" || strings.IndexFunc(p, unicode.IsDigit) < 0 {
+				continue
 			}
+			phoneTokens = append(phoneTokens, p)
+			phoneIndexes = append(phoneIndexes, i)
+			maskable[i] = false
 		}
 	}
 	masked := make([]bool, len(raw))
@@ -657,28 +694,33 @@ func maskValidIBANs(windows [][2]int, indexes []int, maskable, masked []bool) {
 }
 
 // maskInvalidIBANsByLength masks an IBAN-shaped sequence whose checksum does
-// not validate, using the official length of its country. It stops at the
-// exact account length so a neighbouring phone is not hidden.
+// not validate, using the official structure of its country. It stops at the
+// exact account length so a neighbouring phone is not hidden, and it follows
+// letter bank codes such as GB's WEST without concatenating prose.
 func maskInvalidIBANsByLength(tokens []string, indexes []int, maskable, masked []bool) {
 	for i := 0; i < len(tokens); i++ {
 		token := tokens[i]
 		if len(token) < 4 || !ibanPrefixRe.MatchString(token[:4]) {
 			continue
 		}
-		length, ok := ibanLengths[token[:2]]
+		country := token[:2]
+		length, ok := ibanLengths[country]
 		if !ok {
 			continue
 		}
 		joined := ""
 		for j := i; j < len(tokens); j++ {
-			if j > i && !validIBANGroup(tokens[j]) {
+			joined += tokens[j]
+			if len(joined) > length {
 				break
 			}
-			joined += tokens[j]
+			if !ibanBBANMatches(country, joined[4:], len(joined) < length) {
+				break
+			}
 			if len(joined) < length {
 				continue
 			}
-			if len(joined) == length && ibanShapeRe.MatchString(joined) && !validIBAN(joined) {
+			if ibanShapeRe.MatchString(joined) && !validIBAN(joined) {
 				for k := i; k <= j; k++ {
 					if maskable[indexes[k]] {
 						masked[indexes[k]] = true
@@ -690,14 +732,58 @@ func maskInvalidIBANsByLength(tokens []string, indexes []int, maskable, masked [
 	}
 }
 
-// validIBANGroup accepts a numeric group; words between an IBAN prefix and a
-// phone must not be concatenated into the account.
-func validIBANGroup(token string) bool {
-	if token == "" {
+// ibanBBANMatches reports whether bban follows the country structure. A
+// partial BBAN may end in the middle of a structure segment so tokens can be
+// appended one at a time.
+func ibanBBANMatches(country, bban string, partial bool) bool {
+	structure, ok := ibanStructures[country]
+	if !ok {
 		return false
 	}
-	for _, r := range token {
-		if !unicode.IsDigit(r) {
+	pos := 0
+	for i := 0; i < len(structure); {
+		start := i
+		for i < len(structure) && structure[i] >= '0' && structure[i] <= '9' {
+			i++
+		}
+		if start == i || i == len(structure) {
+			return false
+		}
+		count := 0
+		for _, c := range structure[start:i] {
+			count = count*10 + int(c-'0')
+		}
+		class := structure[i]
+		i++
+		remaining := len(bban) - pos
+		if remaining < count {
+			return partial && ibanBBANRunMatches(bban[pos:], class)
+		}
+		if !ibanBBANRunMatches(bban[pos:pos+count], class) {
+			return false
+		}
+		pos += count
+	}
+	return pos == len(bban)
+}
+
+func ibanBBANRunMatches(run string, class byte) bool {
+	for i := 0; i < len(run); i++ {
+		c := run[i]
+		switch class {
+		case 'n':
+			if c < '0' || c > '9' {
+				return false
+			}
+		case 'a':
+			if c < 'A' || c > 'Z' {
+				return false
+			}
+		case 'c':
+			if (c < '0' || c > '9') && (c < 'A' || c > 'Z') {
+				return false
+			}
+		default:
 			return false
 		}
 	}
@@ -777,14 +863,63 @@ func intraTokenPhone(token string) bool {
 }
 
 // leadingPhoneBeforeDate accepts a phone followed by a date glued with a
-// dash, which would otherwise form an overlong numeric run.
+// dash, which would otherwise form an overlong numeric run. The phone is
+// bounded inside the token so a reference prefix cannot hide the number or
+// turn the whole key into the candidate.
 func leadingPhoneBeforeDate(token string) bool {
 	for i := len(token) - 1; i > 0; i-- {
 		if token[i] == '-' && dateRe.MatchString(token[i+1:]) {
-			if phoneFormatted(token[:i]) {
+			if trailingPhoneCandidate(token[:i]) {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// trailingPhoneCandidate looks for a phone suffix that starts after a
+// non-alphanumeric boundary, so pedido_5551234567 is a phone but
+// ORD1TEL22123456 is not.
+func trailingPhoneCandidate(prefix string) bool {
+	if phoneFormatted(prefix) {
+		return true
+	}
+	start := len(prefix)
+	for start > 0 && len(prefix)-start <= maxPhoneScanLength {
+		r, size := utf8.DecodeLastRuneInString(prefix[:start])
+		if !phoneRune(r) {
+			break
+		}
+		start -= size
+	}
+	run := prefix[start:]
+	if len(run) > maxPhoneScanLength {
+		return false
+	}
+	digits := 0
+	for _, r := range run {
+		if unicode.IsDigit(r) {
+			digits++
+		}
+	}
+	// An overlong run is one number, not a phone starting at each separator;
+	// this keeps the digit groups of a dashed IBAN from becoming a candidate.
+	if digits > 15 {
+		return false
+	}
+	for i := start; i < len(prefix); {
+		r, size := utf8.DecodeRuneInString(prefix[i:])
+		if r == '+' || unicode.IsDigit(r) {
+			boundary := i == 0
+			if i > 0 {
+				prev, _ := utf8.DecodeLastRuneInString(prefix[:i])
+				boundary = !unicode.IsLetter(prev) && !unicode.IsDigit(prev)
+			}
+			if boundary && phoneFormatted(strings.TrimRight(prefix[i:], " .-()")) {
+				return true
+			}
+		}
+		i += size
 	}
 	return false
 }
