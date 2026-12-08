@@ -15,6 +15,11 @@ import (
 // identifier in requests and logs.
 const maxOpaqueRefLength = 128
 
+// maxPhoneScanLength bounds one intra-token candidate. A formatted phone with
+// up to 15 digits fits well below it; the cap keeps adversarial separator runs
+// from making DetectPII quadratic.
+const maxPhoneScanLength = 64
+
 // OpaqueRef is a reference to a customer stored in another system. The core
 // never receives the customer's identity: a valid reference contains only
 // identifier characters and is rejected when it looks like personal data.
@@ -329,7 +334,9 @@ func phoneToken(token string) string {
 			token = token[i+1:]
 		}
 	}
-	return trimXExtension(trimPhoneExtension(trimLetterDotSuffix(token)))
+	// Removing a currency suffix can expose dots that preceded it.
+	token = strings.TrimRight(trimLetterDotSuffix(token), ".")
+	return trimXExtension(trimPhoneExtension(token))
 }
 
 // trimPhoneExtension removes a trailing extension label such as ":ext" or
@@ -474,8 +481,23 @@ func intraTokenPhone(token string) bool {
 			continue
 		}
 		end := start
+		digits := 0
+		tooLong := false
 		for end < len(token) && phoneByte(token[end]) {
+			if token[end] >= '0' && token[end] <= '9' {
+				digits++
+				if digits > 15 {
+					break
+				}
+			}
 			end++
+			if end-start > maxPhoneScanLength {
+				tooLong = true
+				break
+			}
+		}
+		if tooLong {
+			continue
 		}
 		candidate := strings.TrimRight(token[start:end], " .-()")
 		end = start + len(candidate)
