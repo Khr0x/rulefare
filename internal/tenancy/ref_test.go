@@ -42,6 +42,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"pedido42-5551234567",
 		"555.123.4567.MXN",
 		"tel:5551234567:ext",
+		"contacto_22123456",
 		"ES9121000418450200051332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
 	}
@@ -95,6 +96,8 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone e164", value: "+52 55 1234 5678", want: []PIIKind{PIIPhone}},
 		{name: "phone formatted", value: "(555) 123-4567", want: []PIIKind{PIIPhone}},
 		{name: "phone plain", value: "5551234567", want: []PIIKind{PIIPhone}},
+		{name: "phone local compact", value: "22123456", want: []PIIKind{PIIPhone}},
+		{name: "phone local compact after label", value: "contacto_22123456", want: []PIIKind{PIIPhone}},
 		{name: "phone compact international", value: "+6903101", want: []PIIKind{PIIPhone}},
 		{name: "phone in a note", value: "Llamar al +52 55 1234 5678, gracias", want: []PIIKind{PIIPhone}},
 		{name: "phone with dots in a note", value: "Llamar al 555.123.4567", want: []PIIKind{PIIPhone}},
@@ -104,9 +107,10 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with glued label and country code", value: "Tel:+52 55 1234 5678", want: []PIIKind{PIIPhone}},
 		{name: "phone before currency suffix", value: "555.123.4567.MXN", want: []PIIKind{PIIPhone}},
 		{name: "phone with label and extension", value: "tel:5551234567:ext", want: []PIIKind{PIIPhone}},
+		{name: "phone with label and split extension", value: "Tel:+690 3101:ext", want: []PIIKind{PIIPhone}},
 		{name: "dni", value: "12345678Z", want: []PIIKind{PIINationalID}},
-		{name: "dni with hyphen", value: "12345678-Z", want: []PIIKind{PIINationalID}},
-		{name: "dni in a note", value: "Documento (12345678 Z)", want: []PIIKind{PIINationalID}},
+		{name: "dni with hyphen", value: "12345678-Z", want: []PIIKind{PIIPhone, PIINationalID}},
+		{name: "dni in a note", value: "Documento (12345678 Z)", want: []PIIKind{PIIPhone, PIINationalID}},
 		{name: "dni after underscore", value: "documento_12345678Z", want: []PIIKind{PIINationalID}},
 		{name: "nie", value: "X1234567L", want: []PIIKind{PIINationalID}},
 		{name: "iban", value: "ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
@@ -118,6 +122,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "iban and phone with words", value: "ES9121000418450200051332 y llamar al +52 55 1234 5678", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "iban and adjacent phone", value: "ES9121000418450200051332 5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "valid iban and adjacent phone with checksum collision", value: "ES9121000418450200051332 5551234550", want: []PIIKind{PIIBankAccount, PIIPhone}},
+		{name: "phone before labeled iban", value: "5551234567:ES9121000418450200051332", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "spaced iban after label", value: "pago:ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
 		{name: "lowercase spaced iban", value: "es91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
 		{name: "invalid iban next to phone", value: "ES00 2100 0418 4502 0005 1332 5551234567", want: []PIIKind{PIIPhone}},
@@ -191,8 +196,8 @@ func TestWarnPIIReportsWithoutBlockingOrLeaking(t *testing.T) {
 	before := maps.Clone(metadata)
 
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 9 {
-		t.Fatalf("WarnPII() = %v, want nine findings with redacted PII fields", findings)
+	if len(findings) != 11 {
+		t.Fatalf("WarnPII() = %v, want eleven findings with redacted PII fields", findings)
 	}
 	// Warning mode must not block or alter the caller's operation.
 	if !maps.Equal(metadata, before) {
@@ -277,18 +282,19 @@ func TestWarnPIIRedactsPIIFieldNames(t *testing.T) {
 	}
 }
 
-func TestWarnPIIRedactsPhoneFieldNameWithSuffix(t *testing.T) {
+func TestWarnPIIRedactsPhoneFieldNames(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	metadata := map[string]string{
-		"555.123.4567.MXN": "ana@example.com",
+		"555.123.4567.MXN":  "ana@example.com",
+		"contacto_22123456": "ana@example.com",
 	}
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 2 {
-		t.Fatalf("WarnPII() = %v, want phone and email findings", findings)
+	if len(findings) != 4 {
+		t.Fatalf("WarnPII() = %v, want phone and email findings for both keys", findings)
 	}
 	raw := logs.String()
-	for _, secret := range []string{"555.123.4567.MXN", "ana@example.com"} {
+	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "ana@example.com"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains %q: %s", secret, raw)
 		}

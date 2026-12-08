@@ -290,11 +290,17 @@ func hasPhoneOutsideIBAN(value string) bool {
 	maskValidIBANs(ibanTokens, ibanIndexes, masked)
 	maskInvalidIBANsByLength(ibanTokens, ibanIndexes, masked)
 	for i := range phoneTokens {
-		if masked[i] || phoneTokens[i] == "" {
+		if phoneTokens[i] == "" {
 			continue
 		}
+		// A token masked as part of an IBAN can still carry a phone before
+		// the account (5551234567:ES91…); masking only hides cross-token
+		// IBAN groups.
 		if intraTokenPhone(phoneTokens[i]) {
 			return true
+		}
+		if masked[i] {
+			continue
 		}
 		for j := i + 1; j <= len(phoneTokens) && j-i <= 6; j++ {
 			if masked[j-1] || phoneTokens[j-1] == "" {
@@ -319,7 +325,23 @@ func phoneToken(token string) string {
 			token = token[i+1:]
 		}
 	}
-	return trimLetterDotSuffix(token)
+	return trimPhoneExtension(trimLetterDotSuffix(token))
+}
+
+// trimPhoneExtension removes a trailing extension label such as ":ext" from a
+// phone token so the numeric groups can still be joined.
+func trimPhoneExtension(token string) string {
+	i := strings.IndexAny(token, ":=")
+	if i <= 0 || i+1 >= len(token) {
+		return token
+	}
+	suffix := token[i+1:]
+	for j := 0; j < len(suffix); j++ {
+		if suffix[j] < 'A' || suffix[j] > 'Z' {
+			return token
+		}
+	}
+	return token[:i]
 }
 
 // trimLetterDotSuffix removes a trailing currency-like suffix such as ".MXN"
@@ -469,10 +491,11 @@ func phoneFormatted(value string) bool {
 	if digits < 7 || digits > 15 {
 		return false
 	}
-	// A bare number with eight or fewer digits is more likely an ID or a
+	// A bare number with fewer than eight digits is more likely an ID or a
 	// date-like value than a phone; a leading + or separators mark an
-	// international/formatted phone.
-	return digits >= 9 || formatted
+	// international/formatted phone. Eight digits covers compact local
+	// numbers such as Mexico City.
+	return digits >= 8 || formatted
 }
 
 func looksLikeNationalID(value string) bool {
