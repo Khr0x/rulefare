@@ -196,6 +196,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone with glued label and following date", value: "tel22123456 2026-12-08", want: []PIIKind{PIIPhone}},
 		{name: "phone before glued date", value: "5551234567-2026-12-08", want: []PIIKind{PIIPhone}},
 		{name: "phone with glued currency", value: "5551234567MXN", want: []PIIKind{PIIPhone}},
+		{name: "phone with unicode digits and glued currency", value: "٢٢١٢٣٤٥٦MXN", want: []PIIKind{PIIPhone}},
 		{name: "phone after reference prefix and glued date", value: "pedido_5551234567-2026-12-08", want: []PIIKind{PIIPhone}},
 		{name: "phone after reference prefix and dated suffix", value: "pedido_5551234567-2026-12-08_rev", want: []PIIKind{PIIPhone}},
 		{name: "phone after numeric reference prefix", value: "pedido123456-5551234567-2026-12-08_rev", want: []PIIKind{PIIPhone}},

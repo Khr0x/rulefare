@@ -711,7 +711,11 @@ func trimGluedCurrency(token string) string {
 	for i > 0 && token[i-1] >= 'A' && token[i-1] <= 'Z' {
 		i--
 	}
-	if i == 0 || len(token)-i < 2 || token[i-1] < '0' || token[i-1] > '9' {
+	if i == 0 || len(token)-i < 2 {
+		return token
+	}
+	prev, _ := utf8.DecodeLastRuneInString(token[:i])
+	if !unicode.IsDigit(prev) {
 		return token
 	}
 	return token[:i]
