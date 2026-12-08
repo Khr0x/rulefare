@@ -353,7 +353,7 @@ func splitPhoneParts(token string) []string {
 			r, _ := utf8.DecodeRuneInString(token[i+1:])
 			sep = r == '+' || unicode.IsLetter(r)
 			if unicode.IsDigit(r) {
-				sep = hasLabelAndPhone(token[start:i])
+				sep = hasLabelAndPhone(token[:i])
 			}
 		}
 		if sep {
