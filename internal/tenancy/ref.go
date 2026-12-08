@@ -385,19 +385,19 @@ func hasPhoneOutsideIBAN(value string) bool {
 	}
 	var phoneTokens []string
 	var phoneIndexes []int
-	windowsByRaw := make([][2]int, len(windows))
-	for k, window := range windows {
-		windowsByRaw[k] = [2]int{ibanIndexes[window[0]], ibanIndexes[window[1]-1]}
+	windowEnds := make([]bool, len(raw))
+	for _, window := range windows {
+		start, end := ibanIndexes[window[0]], ibanIndexes[window[1]-1]
+		if start < end {
+			windowEnds[end] = true
+		}
 	}
 	for i, token := range raw {
 		// A window spanning several raw tokens must separate the candidates
 		// before it from those after it, even when they land in other tokens.
-		for _, window := range windowsByRaw {
-			if window[0] < window[1] && window[1] == i {
-				phoneTokens = append(phoneTokens, "")
-				phoneIndexes = append(phoneIndexes, i)
-				break
-			}
+		if windowEnds[i] {
+			phoneTokens = append(phoneTokens, "")
+			phoneIndexes = append(phoneIndexes, i)
 		}
 		if !validGroups[i] {
 			for _, part := range splitPhoneParts(token, false) {
@@ -662,11 +662,11 @@ func trimCurrencySuffix(token string) string {
 }
 
 // splitIBANTokens separates an IBAN from a glued label or a phone group.
-// Colons, equals signs and dots are separators in metadata, not IBAN
-// characters.
+// Colons, equals signs, underscores and dots are separators in metadata, not
+// IBAN characters.
 func splitIBANTokens(token string) []string {
 	return strings.FieldsFunc(token, func(r rune) bool {
-		return r == ':' || r == '=' || r == '.' || r == '-'
+		return r == ':' || r == '=' || r == '.' || r == '-' || r == '_'
 	})
 }
 

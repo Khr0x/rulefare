@@ -74,6 +74,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"contacto_22123456:ext123",
 		"ES9121000418450200051332",
 		"ES91-2100-0418-4502-0005-1332",
+		"pago_ES91-2100-0418-4502-0005-1332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
 	}
 	for _, raw := range invalid {
@@ -253,6 +254,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "grouped iban with twelve digit group", value: "ES91 210004184502 00051332", want: []PIIKind{PIIBankAccount}},
 		{name: "dotted grouped iban", value: "ES91 210004184502.00051332", want: []PIIKind{PIIBankAccount}},
 		{name: "dashed iban", value: "ES91-2100-0418-4502-0005-1332", want: []PIIKind{PIIBankAccount}},
+		{name: "dashed iban after underscore", value: "pago_ES91-2100-0418-4502-0005-1332", want: []PIIKind{PIIBankAccount}},
 		{name: "dashed iban and phone", value: "ES91-2100-0418-4502-0005-1332-5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "dashed iban and segmented phone", value: "ES91-2100-0418-4502-0005-1332-555-123-4567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "dashed iban and spaced international phone", value: "ES91-2100-0418-4502-0005-1332-+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
@@ -274,6 +276,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "long dotted numeric run", value: strings.Repeat("1.", 2000)},
 		{name: "long alphabetic suffix run", value: "A" + strings.Repeat("-AA", 2000)},
 		{name: "long date run", value: strings.Repeat("2026-12-08-", 1000)},
+		{name: "long valid iban run", value: strings.Repeat("ES9121000418450200051332 ", 2000), want: []PIIKind{PIIBankAccount}},
 		{name: "unicode phone with long separator run", value: "contacto_interno_٢٢١٢" + strings.Repeat("-", 50) + "٣٤٥٦", want: []PIIKind{PIIPhone}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -403,14 +406,15 @@ func TestWarnPIIRedactsPIIFieldNames(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	metadata := map[string]string{
-		"ES9121000418450200051332.": "ana@example.com",
+		"ES9121000418450200051332.":          "ana@example.com",
+		"pago_ES91-2100-0418-4502-0005-1332": "ana@example.com",
 	}
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 2 {
+	if len(findings) != 4 {
 		t.Fatalf("WarnPII() = %v, want IBAN and email findings", findings)
 	}
 	raw := logs.String()
-	for _, secret := range []string{"ES9121000418450200051332", "ana@example.com"} {
+	for _, secret := range []string{"ES9121000418450200051332", "pago_ES91-2100-0418-4502-0005-1332", "ana@example.com"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains %q: %s", secret, raw)
 		}
