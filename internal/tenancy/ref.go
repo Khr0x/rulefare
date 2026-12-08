@@ -9,6 +9,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Khr0x/rulefare/internal/money"
 )
 
 // maxOpaqueRefLength bounds a customer reference so it stays a compact
@@ -703,15 +705,16 @@ func trimXExtension(token string) string {
 	return token
 }
 
-// trimGluedCurrency removes a currency code written directly after the
-// digits (5551234567MXN) while keeping a one-letter extension marker such as
-// pedido-5551234567X.
+// trimGluedCurrency removes a recognized ISO 4217 currency code written
+// directly after the digits (5551234567MXN) while keeping a one-letter
+// extension marker such as pedido-5551234567X or an alphanumeric suffix such
+// as pedido-1234567890SKU.
 func trimGluedCurrency(token string) string {
 	i := len(token)
 	for i > 0 && token[i-1] >= 'A' && token[i-1] <= 'Z' {
 		i--
 	}
-	if i == 0 || len(token)-i < 2 {
+	if i == 0 || len(token)-i < 2 || !money.IsCurrency(token[i:]) {
 		return token
 	}
 	prev, _ := utf8.DecodeLastRuneInString(token[:i])
