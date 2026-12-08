@@ -327,18 +327,25 @@ func hasPhoneOutsideIBAN(value string) bool {
 // still be checked. Dots and dashes inside a phone are kept.
 func phoneToken(token string) string {
 	token = strings.Trim(token, `()[]{}<>,;!?'".`)
-	// Trailing dots and dashes are sentence punctuation, not extensions.
-	token = strings.TrimRight(token, ".-")
-	if i := strings.IndexAny(token, ":="); i > 0 && i+1 < len(token) {
-		// Only treat the prefix as a label when it does not already hold a
-		// phone: contacto_22123456:ext123 must keep the number.
-		if strings.ContainsAny(token[:i], "ABCDEFGHIJKLMNOPQRSTUVWXYZ") && !intraTokenPhone(token[:i]) {
-			token = token[i+1:]
+	for {
+		before := token
+		token = strings.TrimRight(token, `()[]{}<>,;!?'".-`)
+		if i := strings.IndexAny(token, ":="); i > 0 && i+1 < len(token) {
+			// Only treat the prefix as a label when it does not already hold a
+			// phone: contacto_22123456:ext123 must keep the number.
+			if strings.ContainsAny(token[:i], "ABCDEFGHIJKLMNOPQRSTUVWXYZ") && !intraTokenPhone(token[:i]) {
+				token = token[i+1:]
+			}
+		}
+		token = trimCurrencySuffix(token)
+		token = trimPhoneExtension(token)
+		token = trimXExtension(token)
+		token = trimIBANDotSuffix(token)
+		if token == before {
+			break
 		}
 	}
-	// Removing a currency suffix can expose dots that preceded it.
-	token = strings.TrimRight(trimLetterDotSuffix(token), ".-")
-	return trimXExtension(trimPhoneExtension(trimIBANDotSuffix(token)))
+	return token
 }
 
 // trimIBANDotSuffix removes an IBAN joined with a dot, so 3101.ES91… can
@@ -402,11 +409,11 @@ func trimXExtension(token string) string {
 	return token[:i]
 }
 
-// trimLetterDotSuffix removes a trailing currency-like suffix such as ".MXN"
-// (two or more letters after the last dot). Amounts keep their decimal dot.
-func trimLetterDotSuffix(token string) string {
-	i := strings.LastIndexByte(token, '.')
-	if i < 0 || i+1 >= len(token) {
+// trimCurrencySuffix removes a trailing currency-like suffix after the last
+// dot or dash (two or more letters). Amounts keep their decimal separator.
+func trimCurrencySuffix(token string) string {
+	i := strings.LastIndexAny(token, ".-")
+	if i <= 0 || i+1 >= len(token) {
 		return token
 	}
 	suffix := token[i+1:]
