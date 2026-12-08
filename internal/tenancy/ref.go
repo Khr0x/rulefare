@@ -706,19 +706,23 @@ func trimXExtension(token string) string {
 }
 
 // trimGluedCurrency removes a recognized ISO 4217 currency code written
-// directly after the digits (5551234567MXN) while keeping a one-letter
-// extension marker such as pedido-5551234567X or an alphanumeric suffix such
-// as pedido-1234567890SKU.
+// directly after the digits (5551234567MXN). An unknown alphabetic suffix is
+// only treated as a currency-like suffix on a bare phone (5551234567ABC), so
+// prefixed references such as pedido-1234567890SKU and one-letter extension
+// markers such as pedido-5551234567X are preserved.
 func trimGluedCurrency(token string) string {
 	i := len(token)
 	for i > 0 && token[i-1] >= 'A' && token[i-1] <= 'Z' {
 		i--
 	}
-	if i == 0 || len(token)-i < 2 || !money.IsCurrency(token[i:]) {
+	if i == 0 || len(token)-i < 2 {
 		return token
 	}
 	prev, _ := utf8.DecodeLastRuneInString(token[:i])
 	if !unicode.IsDigit(prev) {
+		return token
+	}
+	if suffix := token[i:]; !money.IsCurrency(suffix) && strings.ContainsFunc(token[:i], unicode.IsLetter) {
 		return token
 	}
 	return token[:i]
