@@ -316,7 +316,7 @@ func hasPhoneOutsideIBAN(value string) bool {
 	var phoneTokens []string
 	var phoneIndexes []int
 	for i, token := range raw {
-		allowFormatted := i > 0 && validGroups[i-1]
+		allowFormatted := validGroups[i]
 		for _, part := range splitPhoneParts(token, allowFormatted) {
 			part = phoneToken(part)
 			if part != "" {
