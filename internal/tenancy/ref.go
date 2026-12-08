@@ -90,19 +90,20 @@ type PIIFinding struct {
 }
 
 var (
-	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	dateRe       = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
-	numberRe     = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
-	dniRe        = regexp.MustCompile(`\d{8}[ -]?[A-Z]`)
-	nieRe        = regexp.MustCompile(`[XYZ]\d{7}[ -]?[A-Z]`)
-	uuidRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	uuidSearchRe = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
-	ibanScanRe   = regexp.MustCompile(`[A-Z]{2}\d{2}[A-Z0-9]{11,32}`)
-	ibanShapeRe  = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
-	ibanPrefixRe = regexp.MustCompile(`^[A-Z]{2}\d{2}$`)
-	colonSpaceRe = regexp.MustCompile(`([:=])\s+`)
-	labelDotRe   = regexp.MustCompile(`([A-Z])\.\s+`)
-	safeFieldRe  = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
+	emailRe        = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	dateRe         = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
+	numberRe       = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)
+	dniRe          = regexp.MustCompile(`\d{8}[ -]?[A-Z]`)
+	nieRe          = regexp.MustCompile(`[XYZ]\d{7}[ -]?[A-Z]`)
+	uuidRe         = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	uuidSearchRe   = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+	ibanScanRe     = regexp.MustCompile(`[A-Z]{2}\d{2}[A-Z0-9]{11,32}`)
+	ibanShapeRe    = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]+$`)
+	ibanPrefixRe   = regexp.MustCompile(`^[A-Z]{2}\d{2}$`)
+	colonSpaceRe   = regexp.MustCompile(`([:=])\s+`)
+	labelDotRe     = regexp.MustCompile(`([A-Z])\.\s+`)
+	labeledPhoneRe = regexp.MustCompile(`(?i)(?:^|\s)(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s]+(\+?\d[\d\s().-]{6,}\d)`)
+	safeFieldRe    = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
 )
 
 const dniLetters = "TRWAGMYFPDXBNJZSQVHLCKE"
@@ -284,6 +285,9 @@ func hasPhoneOutsideIBAN(value string) bool {
 	value = maskUUIDs(strings.ToUpper(value))
 	value = colonSpaceRe.ReplaceAllString(value, "$1")
 	value = labelDotRe.ReplaceAllString(value, "${1}.")
+	if hasLabeledPhone(value) {
+		return true
+	}
 	if phoneFormatted(value) {
 		return true
 	}
@@ -475,6 +479,17 @@ func maskableIBANToken(trimmed, ibanToken string) bool {
 		return !strings.ContainsAny(trimmed[:i], "0123456789")
 	}
 	return true
+}
+
+// hasLabeledPhone accepts a phone explicitly introduced by a label even when
+// arbitrary text follows the digits (tel.22123456nota).
+func hasLabeledPhone(value string) bool {
+	for _, match := range labeledPhoneRe.FindAllStringSubmatch(value, -1) {
+		if phoneFormatted(match[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func maskUUIDs(value string) string {
