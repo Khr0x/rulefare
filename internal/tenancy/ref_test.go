@@ -78,6 +78,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"pago_ES91-2100-0418-4502-0005-1332EUR",
 		"LC82-TEST-0000-0000-0000-0000-0000-0001EUR",
 		"MU65-TEST-0102-1111-1111-1111-001M-UREUR",
+		"LC56-TEST-0000-0000-0000-0000-0000-00ABEUR",
 		strings.Repeat("a", maxOpaqueRefLength+1),
 	}
 	for _, raw := range invalid {
@@ -261,6 +262,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "dashed iban with glued currency", value: "pago_ES91-2100-0418-4502-0005-1332EUR", want: []PIIKind{PIIBankAccount}},
 		{name: "maximum length iban with glued currency", value: "LC82-TEST-0000-0000-0000-0000-0000-0001EUR", want: []PIIKind{PIIBankAccount}},
 		{name: "iban ending in letters with glued currency", value: "MU65-TEST-0102-1111-1111-1111-001M-UREUR", want: []PIIKind{PIIBankAccount}},
+		{name: "maximum length letter-ending iban with currency", value: "LC56-TEST-0000-0000-0000-0000-0000-00ABEUR", want: []PIIKind{PIIBankAccount}},
 		{name: "dashed iban and phone", value: "ES91-2100-0418-4502-0005-1332-5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "dashed iban and segmented phone", value: "ES91-2100-0418-4502-0005-1332-555-123-4567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "dashed iban and spaced international phone", value: "ES91-2100-0418-4502-0005-1332-+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
@@ -417,13 +419,14 @@ func TestWarnPIIRedactsPIIFieldNames(t *testing.T) {
 		"pago_ES91-2100-0418-4502-0005-1332EUR":      "ana@example.com",
 		"LC82-TEST-0000-0000-0000-0000-0000-0001EUR": "ana@example.com",
 		"MU65-TEST-0102-1111-1111-1111-001M-UREUR":   "ana@example.com",
+		"LC56-TEST-0000-0000-0000-0000-0000-00ABEUR": "ana@example.com",
 	}
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 10 {
+	if len(findings) != 12 {
 		t.Fatalf("WarnPII() = %v, want IBAN and email findings", findings)
 	}
 	raw := logs.String()
-	for _, secret := range []string{"ES9121000418450200051332", "pago_ES91-2100-0418-4502-0005-1332", "pago_ES91-2100-0418-4502-0005-1332EUR", "LC82-TEST-0000-0000-0000-0000-0000-0001EUR", "MU65-TEST-0102-1111-1111-1111-001M-UREUR", "ana@example.com"} {
+	for _, secret := range []string{"ES9121000418450200051332", "pago_ES91-2100-0418-4502-0005-1332", "pago_ES91-2100-0418-4502-0005-1332EUR", "LC82-TEST-0000-0000-0000-0000-0000-0001EUR", "MU65-TEST-0102-1111-1111-1111-001M-UREUR", "LC56-TEST-0000-0000-0000-0000-0000-00ABEUR", "ana@example.com"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains %q: %s", secret, raw)
 		}

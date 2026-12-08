@@ -559,8 +559,11 @@ func validIBANWindows(tokens []string) [][2]int {
 	for i := 0; i < len(tokens); i++ {
 		for j := i + 1; j <= len(tokens); j++ {
 			candidate := strings.Join(tokens[i:j], "")
-			trailing := trailingLetters(candidate)
-			if len(candidate)-trailing > 34 || (len(candidate) > 34 && trailing > maxIBANCurrencySuffix) {
+			trimmed := trailingLetters(candidate)
+			if trimmed > maxIBANCurrencySuffix {
+				trimmed = maxIBANCurrencySuffix
+			}
+			if len(candidate)-trimmed > 34 {
 				break
 			}
 			if validIBANOrCurrency(candidate) {
