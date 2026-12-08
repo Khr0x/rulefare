@@ -43,6 +43,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"555.123.4567.MXN",
 		"tel:5551234567:ext",
 		"contacto_22123456",
+		"22123456x123",
 		"ES9121000418450200051332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
 	}
@@ -108,6 +109,8 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone before currency suffix", value: "555.123.4567.MXN", want: []PIIKind{PIIPhone}},
 		{name: "phone with label and extension", value: "tel:5551234567:ext", want: []PIIKind{PIIPhone}},
 		{name: "phone with label and split extension", value: "Tel:+690 3101:ext", want: []PIIKind{PIIPhone}},
+		{name: "phone with numeric extension", value: "Tel:+690 3101:ext123", want: []PIIKind{PIIPhone}},
+		{name: "phone with x extension", value: "22123456x123", want: []PIIKind{PIIPhone}},
 		{name: "dni", value: "12345678Z", want: []PIIKind{PIINationalID}},
 		{name: "dni with hyphen", value: "12345678-Z", want: []PIIKind{PIIPhone, PIINationalID}},
 		{name: "dni in a note", value: "Documento (12345678 Z)", want: []PIIKind{PIIPhone, PIINationalID}},
@@ -288,13 +291,14 @@ func TestWarnPIIRedactsPhoneFieldNames(t *testing.T) {
 	metadata := map[string]string{
 		"555.123.4567.MXN":  "ana@example.com",
 		"contacto_22123456": "ana@example.com",
+		"22123456x123":      "ana@example.com",
 	}
 	findings := WarnPII(logger, metadata)
-	if len(findings) != 4 {
-		t.Fatalf("WarnPII() = %v, want phone and email findings for both keys", findings)
+	if len(findings) != 6 {
+		t.Fatalf("WarnPII() = %v, want phone and email findings for every key", findings)
 	}
 	raw := logs.String()
-	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "ana@example.com"} {
+	for _, secret := range []string{"555.123.4567.MXN", "contacto_22123456", "22123456x123", "ana@example.com"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains %q: %s", secret, raw)
 		}

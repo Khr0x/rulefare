@@ -325,19 +325,41 @@ func phoneToken(token string) string {
 			token = token[i+1:]
 		}
 	}
-	return trimPhoneExtension(trimLetterDotSuffix(token))
+	return trimXExtension(trimPhoneExtension(trimLetterDotSuffix(token)))
 }
 
-// trimPhoneExtension removes a trailing extension label such as ":ext" from a
-// phone token so the numeric groups can still be joined.
+// trimPhoneExtension removes a trailing extension label such as ":ext" or
+// ":ext123" from a phone token so the numeric groups can still be joined.
 func trimPhoneExtension(token string) string {
 	i := strings.IndexAny(token, ":=")
 	if i <= 0 || i+1 >= len(token) {
 		return token
 	}
+	if !strings.ContainsAny(token[:i], "0123456789") {
+		return token
+	}
 	suffix := token[i+1:]
+	if suffix[0] < 'A' || suffix[0] > 'Z' {
+		return token
+	}
 	for j := 0; j < len(suffix); j++ {
-		if suffix[j] < 'A' || suffix[j] > 'Z' {
+		c := suffix[j]
+		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return token
+		}
+	}
+	return token[:i]
+}
+
+// trimXExtension removes a trailing extension written as x123, so
+// 22123456x123 is still recognized as an eight-digit local phone.
+func trimXExtension(token string) string {
+	i := strings.LastIndexByte(token, 'X')
+	if i <= 0 || i+1 >= len(token) || token[i-1] < '0' || token[i-1] > '9' {
+		return token
+	}
+	for j := i + 1; j < len(token); j++ {
+		if token[j] < '0' || token[j] > '9' {
 			return token
 		}
 	}
@@ -364,7 +386,9 @@ func trimLetterDotSuffix(token string) string {
 }
 
 func maskUUIDs(value string) string {
-	return uuidSearchRe.ReplaceAllString(value, "X")
+	// Use a neutral letter that is not the x-extension marker, so a UUID
+	// replaced inside a numeric run does not become "number x digits".
+	return uuidSearchRe.ReplaceAllString(value, "Z")
 }
 
 func maskValidIBANs(tokens []string, indexes []int, masked []bool) {
