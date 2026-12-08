@@ -402,10 +402,11 @@ func intraTokenPhone(token string) bool {
 		for end < len(token) && phoneByte(token[end]) {
 			end++
 		}
+		candidate := strings.TrimRight(token[start:end], " .-()")
+		end = start + len(candidate)
 		if end < len(token) && isWordByte(token[end]) {
 			continue
 		}
-		candidate := strings.TrimRight(token[start:end], " .-()")
 		if phoneFormatted(candidate) {
 			return true
 		}
@@ -535,6 +536,11 @@ func containsValidIBAN(value string) bool {
 func validIBAN(candidate string) bool {
 	s := strings.ReplaceAll(candidate, " ", "")
 	if len(s) < 15 || len(s) > 34 || !ibanShapeRe.MatchString(s) {
+		return false
+	}
+	// A checksum can collide when a phone is appended to a valid IBAN; the
+	// official country length keeps the account boundary unambiguous.
+	if length, ok := ibanLengths[s[:2]]; ok && len(s) != length {
 		return false
 	}
 	rearranged := s[4:] + s[:4]

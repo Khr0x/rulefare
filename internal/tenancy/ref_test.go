@@ -40,6 +40,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"documento_12345678Z",
 		"pedido42_5551234567",
 		"pedido42-5551234567",
+		"555.123.4567.MXN",
 		"ES9121000418450200051332",
 		strings.Repeat("a", maxOpaqueRefLength+1),
 	}
@@ -99,6 +100,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone after letters", value: "pedido42-5551234567", want: []PIIKind{PIIPhone}},
 		{name: "phone with glued label", value: "Tel:+690 3101", want: []PIIKind{PIIPhone}},
 		{name: "phone with glued label and country code", value: "Tel:+52 55 1234 5678", want: []PIIKind{PIIPhone}},
+		{name: "phone before currency suffix", value: "555.123.4567.MXN", want: []PIIKind{PIIPhone}},
 		{name: "dni", value: "12345678Z", want: []PIIKind{PIINationalID}},
 		{name: "dni with hyphen", value: "12345678-Z", want: []PIIKind{PIINationalID}},
 		{name: "dni in a note", value: "Documento (12345678 Z)", want: []PIIKind{PIINationalID}},
@@ -112,6 +114,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "iban and phone", value: "ES91 2100 0418 4502 0005 1332, llamar +52 55 1234 5678", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "iban and phone with words", value: "ES9121000418450200051332 y llamar al +52 55 1234 5678", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "iban and adjacent phone", value: "ES9121000418450200051332 5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
+		{name: "valid iban and adjacent phone with checksum collision", value: "ES9121000418450200051332 5551234550", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "spaced iban after label", value: "pago:ES91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
 		{name: "lowercase spaced iban", value: "es91 2100 0418 4502 0005 1332", want: []PIIKind{PIIBankAccount}},
 		{name: "invalid iban next to phone", value: "ES00 2100 0418 4502 0005 1332 5551234567", want: []PIIKind{PIIPhone}},
@@ -261,6 +264,27 @@ func TestWarnPIIRedactsPIIFieldNames(t *testing.T) {
 	}
 	raw := logs.String()
 	for _, secret := range []string{"ES9121000418450200051332", "ana@example.com"} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("log contains %q: %s", secret, raw)
+		}
+	}
+	if !strings.Contains(raw, `"field_redacted":true`) {
+		t.Fatalf("PII field name was not redacted: %s", raw)
+	}
+}
+
+func TestWarnPIIRedactsPhoneFieldNameWithSuffix(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	metadata := map[string]string{
+		"555.123.4567.MXN": "ana@example.com",
+	}
+	findings := WarnPII(logger, metadata)
+	if len(findings) != 2 {
+		t.Fatalf("WarnPII() = %v, want phone and email findings", findings)
+	}
+	raw := logs.String()
+	for _, secret := range []string{"555.123.4567.MXN", "ana@example.com"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("log contains %q: %s", secret, raw)
 		}
