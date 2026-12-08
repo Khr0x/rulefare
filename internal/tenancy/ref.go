@@ -103,6 +103,7 @@ var (
 	colonSpaceRe   = regexp.MustCompile(`([:=])\s+`)
 	labelDotRe     = regexp.MustCompile(`([A-Z])\.\s+`)
 	labeledPhoneRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]+(\+?\p{Nd}[\p{Nd}\s().-]{6,}\p{Nd})`)
+	labelPrefixRe  = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp)[.:=\s(\[]+\p{Nd}{8,}$`)
 	safeFieldRe    = regexp.MustCompile(`^[\p{L}0-9_.\-]{1,64}$`)
 )
 
@@ -302,7 +303,8 @@ func hasPhoneOutsideIBAN(value string) bool {
 		maskable[i] = true
 	}
 	for i, token := range raw {
-		for _, part := range splitPhoneParts(token, hasIBAN) {
+		allowFormatted := hasIBAN && i > 0 && isIBANGroup(raw[i-1])
+		for _, part := range splitPhoneParts(token, allowFormatted) {
 			part = phoneToken(part)
 			if part != "" {
 				phoneTokens = append(phoneTokens, part)
@@ -359,7 +361,6 @@ func hasPhoneOutsideIBAN(value string) bool {
 func splitPhoneParts(token string, allowFormatted bool) []string {
 	var parts []string
 	start := 0
-	letters := false
 	digits := 0
 	dots := 0
 	for i := 0; i < len(token); i++ {
@@ -369,7 +370,7 @@ func splitPhoneParts(token string, allowFormatted bool) []string {
 			r, _ := utf8.DecodeRuneInString(token[i+1:])
 			sep = r == '+' || unicode.IsLetter(r)
 			if unicode.IsDigit(r) {
-				sep = letters && digits >= 8
+				sep = labelPrefixRe.MatchString(token[:i])
 				if !sep && digits > 0 && (allowFormatted || dots == 0) {
 					suffixDigits, suffixDot := phoneDigitRun(token[i+1:])
 					sep = suffixDigits >= 8 && suffixDigits <= 15 && (!suffixDot || allowFormatted)
@@ -387,8 +388,6 @@ func splitPhoneParts(token string, allowFormatted bool) []string {
 		}
 		if c >= '0' && c <= '9' {
 			digits++
-		} else if r, _ := utf8.DecodeRuneInString(token[i:]); unicode.IsLetter(r) {
-			letters = true
 		}
 	}
 	if start < len(token) {
@@ -420,6 +419,20 @@ func phoneDigitRun(s string) (digits int, internalDot bool) {
 		runes++
 	}
 	return digits, internalDot
+}
+
+// isIBANGroup reports a four-character alphanumeric IBAN group.
+func isIBANGroup(token string) bool {
+	if len(token) != 4 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	return true
 }
 
 func phoneToken(token string) string {

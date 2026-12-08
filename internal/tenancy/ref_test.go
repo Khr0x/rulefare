@@ -21,6 +21,7 @@ func TestParseOpaqueRef(t *testing.T) {
 		"pedido-5551234567X",
 		"pedido_1234-5678-9012-3456",
 		"1234.5678.90123456",
+		"pedido-1234.5678.90123456",
 		strings.Repeat("a", maxOpaqueRefLength),
 	}
 	for _, raw := range valid {
@@ -185,6 +186,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "grouped iban and twelve digit dotted phone", value: "ES91 2100 0418 4502 0005 1332.525512345678", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and twelve digit dotted phone with trailing dot", value: "ES91 2100 0418 4502 0005 1332.525512345678.", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and formatted twelve digit phone", value: "ES91 2100 0418 4502 0005 1332.525.512.345678", want: []PIIKind{PIIBankAccount, PIIPhone}},
+		{name: "iban and unrelated dotted identifier", value: "ES91 2100 0418 4502 0005 1332 referencia 1234.5678.90123456", want: []PIIKind{PIIBankAccount}},
 		{name: "grouped iban and colon phone", value: "ES91 2100 0418 4502 0005 1332:5551234567", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and labeled grouped phone", value: "ES91 2100 0418 4502 0005 1332:+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
 		{name: "grouped iban and dotted grouped phone", value: "ES91 2100 0418 4502 0005 1332.+690 3101", want: []PIIKind{PIIBankAccount, PIIPhone}},
@@ -207,6 +209,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "sixteen digit run", value: "1234567890123456"},
 		{name: "formatted sixteen digit run", value: "pedido_1234-5678-9012-3456"},
 		{name: "dotted sixteen digit identifier", value: "1234.5678.90123456"},
+		{name: "prefixed dotted sixteen digit identifier", value: "pedido-1234.5678.90123456"},
 		{name: "long separator run", value: strings.Repeat("1-", 2000)},
 		{name: "long dotted numeric run", value: strings.Repeat("1.", 2000)},
 		{name: "long alphabetic suffix run", value: "A" + strings.Repeat("-AA", 2000)},
