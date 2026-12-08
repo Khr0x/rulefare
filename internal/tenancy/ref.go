@@ -350,8 +350,8 @@ func splitPhoneParts(token string) []string {
 		c := token[i]
 		sep := c == ':' || c == '='
 		if c == '.' && i+1 < len(token) {
-			next := token[i+1]
-			sep = next == '+' || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z')
+			r, _ := utf8.DecodeRuneInString(token[i+1:])
+			sep = r == '+' || unicode.IsLetter(r)
 		}
 		if sep {
 			if i > start {
@@ -394,16 +394,16 @@ func trimIBANDotSuffix(token string) string {
 // trimXExtension removes a trailing extension written as x123, so
 // 22123456x123 is still recognized as an eight-digit local phone.
 func trimXExtension(token string) string {
-	i := strings.LastIndexByte(token, 'X')
-	if i <= 0 || i+1 >= len(token) || token[i-1] < '0' || token[i-1] > '9' {
-		return token
-	}
-	for j := i + 1; j < len(token); j++ {
-		if token[j] < '0' || token[j] > '9' {
-			return token
+	for i := 1; i+1 < len(token); i++ {
+		if token[i] != 'X' {
+			continue
 		}
+		if token[i-1] < '0' || token[i-1] > '9' || token[i+1] < '0' || token[i+1] > '9' {
+			continue
+		}
+		return token[:i]
 	}
-	return token[:i]
+	return token
 }
 
 // trimCurrencySuffix removes a trailing currency-like suffix after the last
