@@ -558,12 +558,28 @@ func validIBANWindows(tokens []string) [][2]int {
 			if len(candidate) > 34 {
 				break
 			}
-			if validIBAN(candidate) {
+			if validIBAN(candidate) || validIBAN(trimIBANCurrency(candidate)) {
 				windows = append(windows, [2]int{i, j})
 			}
 		}
 	}
 	return windows
+}
+
+// trimIBANCurrency removes a currency-like suffix glued to the last IBAN
+// group (…1332EUR) so the account end is still recognized.
+func trimIBANCurrency(candidate string) string {
+	i := len(candidate)
+	for i > 0 && candidate[i-1] >= 'A' && candidate[i-1] <= 'Z' {
+		i--
+	}
+	if i == len(candidate) || len(candidate)-i < 2 || i == 0 {
+		return candidate
+	}
+	if candidate[i-1] < '0' || candidate[i-1] > '9' {
+		return candidate
+	}
+	return candidate[:i]
 }
 
 // validIBANGroupIndexes maps the raw token positions covered by any window.
