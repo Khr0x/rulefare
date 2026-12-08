@@ -280,22 +280,37 @@ func hasPhoneOutsideIBAN(value string) bool {
 		return true
 	}
 	raw := strings.Fields(value)
-	phoneTokens := make([]string, len(raw))
+	var phoneTokens []string
+	var phoneIndexes []int
 	var ibanTokens []string
 	var ibanIndexes []int
+	maskable := make([]bool, len(raw))
+	for i := range maskable {
+		maskable[i] = true
+	}
 	for i, token := range raw {
-		phoneTokens[i] = phoneToken(token)
+		for _, part := range splitPhoneParts(token) {
+			part = phoneToken(part)
+			if part != "" {
+				phoneTokens = append(phoneTokens, part)
+				phoneIndexes = append(phoneIndexes, i)
+			}
+		}
 		trimmed := strings.Trim(token, `()[]{}<>,;:!?'".`)
 		for _, part := range splitIBANTokens(trimmed) {
-			if part != "" && maskableIBANToken(trimmed, part) {
-				ibanTokens = append(ibanTokens, part)
-				ibanIndexes = append(ibanIndexes, i)
+			if part == "" {
+				continue
+			}
+			ibanTokens = append(ibanTokens, part)
+			ibanIndexes = append(ibanIndexes, i)
+			if !maskableIBANToken(trimmed, part) {
+				maskable[i] = false
 			}
 		}
 	}
 	masked := make([]bool, len(raw))
-	maskValidIBANs(ibanTokens, ibanIndexes, masked)
-	maskInvalidIBANsByLength(ibanTokens, ibanIndexes, masked)
+	maskValidIBANs(ibanTokens, ibanIndexes, maskable, masked)
+	maskInvalidIBANsByLength(ibanTokens, ibanIndexes, maskable, masked)
 	for i := range phoneTokens {
 		if phoneTokens[i] == "" {
 			continue
@@ -306,11 +321,11 @@ func hasPhoneOutsideIBAN(value string) bool {
 		if intraTokenPhone(phoneTokens[i]) {
 			return true
 		}
-		if masked[i] {
+		if masked[phoneIndexes[i]] {
 			continue
 		}
 		for j := i + 1; j <= len(phoneTokens) && j-i <= 6; j++ {
-			if masked[j-1] || phoneTokens[j-1] == "" {
+			if masked[phoneIndexes[j-1]] || phoneTokens[j-1] == "" {
 				break
 			}
 			if phoneFormatted(strings.Join(phoneTokens[i:j], " ")) {
@@ -325,20 +340,19 @@ func hasPhoneOutsideIBAN(value string) bool {
 // Tel: or telefono= when the label has letters, and drops a trailing
 // currency-like suffix such as ".MXN" so a phone followed by a currency can
 // still be checked. Dots and dashes inside a phone are kept.
+// splitPhoneParts separates glued labels and extensions from a phone token.
+func splitPhoneParts(token string) []string {
+	return strings.FieldsFunc(token, func(r rune) bool {
+		return r == ':' || r == '='
+	})
+}
+
 func phoneToken(token string) string {
 	token = strings.Trim(token, `()[]{}<>,;!?'".`)
 	for {
 		before := token
 		token = strings.TrimRight(token, `()[]{}<>,;!?'".-`)
-		if i := strings.IndexAny(token, ":="); i > 0 && i+1 < len(token) {
-			// Only treat the prefix as a label when it does not already hold a
-			// phone: contacto_22123456:ext123 must keep the number.
-			if strings.ContainsAny(token[:i], "ABCDEFGHIJKLMNOPQRSTUVWXYZ") && !intraTokenPhone(token[:i]) {
-				token = token[i+1:]
-			}
-		}
 		token = trimCurrencySuffix(token)
-		token = trimPhoneExtension(token)
 		token = trimXExtension(token)
 		token = trimIBANDotSuffix(token)
 		if token == before {
@@ -354,42 +368,6 @@ func trimIBANDotSuffix(token string) string {
 	i := strings.LastIndexByte(token, '.')
 	if i <= 0 || i+1+4 > len(token) || !ibanPrefixRe.MatchString(token[i+1:i+5]) {
 		return token
-	}
-	return token[:i]
-}
-
-// trimPhoneExtension removes a trailing extension label such as ":ext" or
-// ":ext123" from a phone token so the numeric groups can still be joined.
-func trimPhoneExtension(token string) string {
-	i := strings.IndexAny(token, ":=")
-	if i <= 0 || i+1 >= len(token) {
-		return token
-	}
-	if !strings.ContainsAny(token[:i], "0123456789") {
-		return token
-	}
-	suffix := token[i+1:]
-	numeric := true
-	for j := 0; j < len(suffix); j++ {
-		if suffix[j] < '0' || suffix[j] > '9' {
-			numeric = false
-			break
-		}
-	}
-	if numeric {
-		if len(suffix) > 6 {
-			return token
-		}
-		return token[:i]
-	}
-	if suffix[0] < 'A' || suffix[0] > 'Z' {
-		return token
-	}
-	for j := 0; j < len(suffix); j++ {
-		c := suffix[j]
-		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
-			return token
-		}
 	}
 	return token[:i]
 }
@@ -457,7 +435,7 @@ func maskUUIDs(value string) string {
 	return uuidSearchRe.ReplaceAllString(value, "Z")
 }
 
-func maskValidIBANs(tokens []string, indexes []int, masked []bool) {
+func maskValidIBANs(tokens []string, indexes []int, maskable, masked []bool) {
 	for i := 0; i < len(tokens); i++ {
 		for j := i + 1; j <= len(tokens); j++ {
 			candidate := strings.Join(tokens[i:j], "")
@@ -466,7 +444,9 @@ func maskValidIBANs(tokens []string, indexes []int, masked []bool) {
 			}
 			if validIBAN(candidate) {
 				for k := i; k < j; k++ {
-					masked[indexes[k]] = true
+					if maskable[indexes[k]] {
+						masked[indexes[k]] = true
+					}
 				}
 			}
 		}
@@ -476,7 +456,7 @@ func maskValidIBANs(tokens []string, indexes []int, masked []bool) {
 // maskInvalidIBANsByLength masks an IBAN-shaped sequence whose checksum does
 // not validate, using the official length of its country. It stops at the
 // exact account length so a neighbouring phone is not hidden.
-func maskInvalidIBANsByLength(tokens []string, indexes []int, masked []bool) {
+func maskInvalidIBANsByLength(tokens []string, indexes []int, maskable, masked []bool) {
 	for i := 0; i < len(tokens); i++ {
 		token := tokens[i]
 		if len(token) < 4 || !ibanPrefixRe.MatchString(token[:4]) {
@@ -494,7 +474,9 @@ func maskInvalidIBANsByLength(tokens []string, indexes []int, masked []bool) {
 			}
 			if len(joined) == length && ibanShapeRe.MatchString(joined) && !validIBAN(joined) {
 				for k := i; k <= j; k++ {
-					masked[indexes[k]] = true
+					if maskable[indexes[k]] {
+						masked[indexes[k]] = true
+					}
 				}
 			}
 			break
