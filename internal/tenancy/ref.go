@@ -286,10 +286,11 @@ func hasPhoneOutsideIBAN(value string) bool {
 	for i, token := range raw {
 		phoneTokens[i] = phoneToken(token)
 		trimmed := strings.Trim(token, `()[]{}<>,;:!?'".`)
-		ibanToken := stripIBANLabel(trimmed)
-		if ibanToken != "" && maskableIBANToken(trimmed, ibanToken) {
-			ibanTokens = append(ibanTokens, ibanToken)
-			ibanIndexes = append(ibanIndexes, i)
+		for _, part := range splitIBANTokens(trimmed) {
+			if part != "" && maskableIBANToken(trimmed, part) {
+				ibanTokens = append(ibanTokens, part)
+				ibanIndexes = append(ibanIndexes, i)
+			}
 		}
 	}
 	masked := make([]bool, len(raw))
@@ -420,6 +421,15 @@ func trimLetterDotSuffix(token string) string {
 	return token[:i]
 }
 
+// splitIBANTokens separates an IBAN from a glued label or a phone group.
+// Colons, equals signs and dots are separators in metadata, not IBAN
+// characters.
+func splitIBANTokens(token string) []string {
+	return strings.FieldsFunc(token, func(r rune) bool {
+		return r == ':' || r == '=' || r == '.'
+	})
+}
+
 // maskableIBANToken reports whether masking the whole raw token is safe. When
 // the IBAN follows a label but the prefix already carries digits
 // (3101:ES91…), the phone token keeps that prefix, so masking the raw token
@@ -485,22 +495,15 @@ func maskInvalidIBANsByLength(tokens []string, indexes []int, masked []bool) {
 	}
 }
 
-func stripIBANLabel(token string) string {
-	for _, separator := range []string{":", "=", "."} {
-		if i := strings.LastIndex(token, separator); i >= 0 {
-			token = token[i+1:]
-		}
-	}
-	return token
-}
-
 func normalizedIBANTokens(value string) []string {
 	tokens := strings.Fields(strings.ToUpper(value))
-	kept := tokens[:0]
+	var kept []string
 	for _, token := range tokens {
-		token = stripIBANLabel(strings.Trim(token, `()[]{}<>,;:.!?'"`))
-		if token != "" {
-			kept = append(kept, token)
+		token = strings.Trim(token, `()[]{}<>,;:.!?'"`)
+		for _, part := range splitIBANTokens(token) {
+			if part != "" {
+				kept = append(kept, part)
+			}
 		}
 	}
 	return kept
