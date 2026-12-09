@@ -331,6 +331,9 @@ func valuePIIKinds(value string) []PIIKind {
 // checked inside tokens and across up to six tokens.
 func hasPhoneOutsideIBAN(value string) bool {
 	value = maskUUIDs(strings.ToUpper(value))
+	// Mask emails before tokenization so an email local part is not scanned as
+	// a phone; email detection runs separately in valuePIIKinds.
+	value = emailRe.ReplaceAllString(value, "Z")
 	value = colonSpaceRe.ReplaceAllString(value, "$1")
 	value = labelDotRe.ReplaceAllString(value, "${1}.")
 	if hasLabeledPhone(value) {
@@ -996,8 +999,7 @@ func scanTokenPhone(token string) bool {
 		candidateEnd := start + len(candidate)
 		if candidateEnd < len(token) {
 			next, _ := utf8.DecodeRuneInString(token[candidateEnd:])
-			// An email domain separator ends a local part, not a phone.
-			if unicode.IsLetter(next) || unicode.IsDigit(next) || next == '@' {
+			if unicode.IsLetter(next) || unicode.IsDigit(next) {
 				start += size
 				continue
 			}
