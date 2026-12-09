@@ -710,10 +710,11 @@ func trimXExtension(token string) string {
 
 // trimGluedCurrency removes a recognized ISO 4217 currency code written
 // directly after the digits (5551234567MXN). An unknown alphabetic suffix is
-// only treated as a currency-like suffix on a bare phone (5551234567ABC) or a
-// labeled phone (contacto_22123456ABC), so prefixed references such as
-// pedido-1234567890SKU and one-letter extension markers such as
-// pedido-5551234567X are preserved.
+// only treated as a currency-like suffix on a bare phone (5551234567ABC), a
+// labeled phone (contacto_22123456ABC) or an explicit international phone
+// (aviso-+525551234567ABC), so prefixed references such as
+// pedido-1234567890SKU and pedido42-1234567890SKU, and one-letter extension
+// markers such as pedido-5551234567X, are preserved.
 func trimGluedCurrency(token string) string {
 	i := len(token)
 	for i > 0 && token[i-1] >= 'A' && token[i-1] <= 'Z' {
@@ -735,13 +736,14 @@ func trimGluedCurrency(token string) string {
 // gluedSuffixTrimmable reports whether an unknown alphabetic suffix belongs to
 // a phone rather than a prefixed reference. A bare phone has no letters before
 // the digits; a labeled phone has a label such as contacto_ before them; and an
-// alphanumeric prefix such as pedido42- keeps the suffix removable so the phone
-// after it is still checked.
+// explicit international phone has a plus sign before the number. Digits in an
+// alphanumeric reference prefix do not make its suffix a currency.
 func gluedSuffixTrimmable(prefix string) bool {
 	if !strings.ContainsFunc(prefix, unicode.IsLetter) {
 		return true
 	}
-	if strings.ContainsFunc(strings.TrimRightFunc(prefix, unicode.IsDigit), unicode.IsDigit) {
+	beforeDigits := strings.TrimRightFunc(prefix, unicode.IsDigit)
+	if strings.ContainsRune(beforeDigits, '+') {
 		return true
 	}
 	return hasLabelPrefix(prefix) || phoneLabelRe.MatchString(prefix)
