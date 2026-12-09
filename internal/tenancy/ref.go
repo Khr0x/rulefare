@@ -948,6 +948,7 @@ func normalizedIBANTokens(value string) []string {
 // intraTokenPhone scans a token such as pedido42-5551234567, starting a
 // candidate after any non-alphanumeric boundary and requiring one on the
 // right too, so pedido-5551234567X is an alphanumeric reference, not a phone.
+// A plus sign starts a candidate even when glued to a label (Tel+6903101).
 // It works on runes so Unicode digits are recognized too.
 func intraTokenPhone(token string) bool {
 	if leadingPhoneBeforeDate(token) {
@@ -966,7 +967,7 @@ func scanTokenPhone(token string) bool {
 		}
 		if start > 0 {
 			prev, _ := utf8.DecodeLastRuneInString(token[:start])
-			if unicode.IsLetter(prev) || unicode.IsDigit(prev) {
+			if unicode.IsDigit(prev) || (unicode.IsLetter(prev) && r != '+') {
 				start += size
 				continue
 			}
