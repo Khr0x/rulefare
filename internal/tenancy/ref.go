@@ -844,7 +844,7 @@ func emailMatchEnds(value string, end int) bool {
 			return true
 		}
 		r, _ = utf8.DecodeRuneInString(rest[i:])
-		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_')
+		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '@')
 	}
 	return r != '-' && r != '_' && r != '@' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
