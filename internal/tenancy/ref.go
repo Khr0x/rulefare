@@ -996,7 +996,8 @@ func scanTokenPhone(token string) bool {
 		candidateEnd := start + len(candidate)
 		if candidateEnd < len(token) {
 			next, _ := utf8.DecodeRuneInString(token[candidateEnd:])
-			if unicode.IsLetter(next) || unicode.IsDigit(next) {
+			// An email domain separator ends a local part, not a phone.
+			if unicode.IsLetter(next) || unicode.IsDigit(next) || next == '@' {
 				start += size
 				continue
 			}
