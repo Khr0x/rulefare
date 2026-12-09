@@ -98,7 +98,7 @@ type PIIFinding struct {
 const phoneLabelsPattern = `tel|telefono|teléfono|contacto|phone|movil|móvil|cel|whatsapp`
 
 var (
-	emailRe        = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	emailRe        = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}`)
 	dateRe         = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
 	dateSearchRe   = regexp.MustCompile(`\d{4}[-/]\d{1,2}[-/]\d{1,2}`)
 	numberRe       = regexp.MustCompile(`^-?\d+[.,]\d{1,2}$`)

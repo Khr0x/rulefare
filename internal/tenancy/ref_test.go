@@ -212,6 +212,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 		{name: "phone after prefixed plus with glued non-currency suffix", value: "aviso-+525551234567ABC", want: []PIIKind{PIIPhone}},
 		{name: "short phone with glued plus and non-currency suffix", value: "aviso+6903101ABC", want: []PIIKind{PIIPhone}},
 		{name: "short phone before short at sign", value: "aviso+6903101@15h", want: []PIIKind{PIIPhone}},
+		{name: "short phone before invalid dotted domain", value: "aviso+6903101@15h..com", want: []PIIKind{PIIPhone}},
 		{name: "reference with non-currency suffix", value: "pedido-1234567890SKU"},
 		{name: "reference with digits and non-currency suffix", value: "pedido42-1234567890SKU"},
 		{name: "reference with plus outside the phone run", value: "C++-pedido-1234567890SKU"},
