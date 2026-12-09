@@ -736,17 +736,33 @@ func trimGluedCurrency(token string) string {
 // gluedSuffixTrimmable reports whether an unknown alphabetic suffix belongs to
 // a phone rather than a prefixed reference. A bare phone has no letters before
 // the digits; a labeled phone has a label such as contacto_ before them; and an
-// explicit international phone has a plus sign before the number. Digits in an
-// alphanumeric reference prefix do not make its suffix a currency.
+// explicit international phone has a plus sign in the same contiguous phone run.
+// Digits in an alphanumeric reference prefix do not make its suffix a currency.
 func gluedSuffixTrimmable(prefix string) bool {
 	if !strings.ContainsFunc(prefix, unicode.IsLetter) {
 		return true
 	}
-	beforeDigits := strings.TrimRightFunc(prefix, unicode.IsDigit)
-	if strings.ContainsRune(beforeDigits, '+') {
+	if hasTrailingPhonePlus(prefix) {
 		return true
 	}
 	return hasLabelPrefix(prefix) || phoneLabelRe.MatchString(prefix)
+}
+
+// hasTrailingPhonePlus reports whether the contiguous phone-like run at the end
+// of prefix contains a plus sign, so a plus elsewhere in the value does not
+// authorize trimming the suffix.
+func hasTrailingPhonePlus(prefix string) bool {
+	for i := len(prefix); i > 0; {
+		r, size := utf8.DecodeLastRuneInString(prefix[:i])
+		if r == '+' {
+			return true
+		}
+		if !phoneRune(r) {
+			return false
+		}
+		i -= size
+	}
+	return false
 }
 
 // trimCurrencySuffix removes a trailing currency-like suffix after the last
