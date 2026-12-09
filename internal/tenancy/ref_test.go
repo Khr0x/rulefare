@@ -161,6 +161,7 @@ func TestDetectPIIValueHeuristics(t *testing.T) {
 	}{
 		{name: "email", value: "ana@example.com", want: []PIIKind{PIIEmail}},
 		{name: "email with trailing sentence dot", value: "Contacto ana@example.com.", want: []PIIKind{PIIEmail}},
+		{name: "email with trailing ellipsis", value: "Contacto ana@example.com...", want: []PIIKind{PIIEmail}},
 		{name: "email with phone-like plus tag", value: "ana+6903101@example.com", want: []PIIKind{PIIEmail}},
 		{name: "email with phone-like tag", value: "ana+525551234567@example.com", want: []PIIKind{PIIEmail}},
 		{name: "email with dotted phone-like tag", value: "ana+6903101.info@example.com", want: []PIIKind{PIIEmail}},

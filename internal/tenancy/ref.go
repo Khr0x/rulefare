@@ -833,14 +833,18 @@ func emailMatchEnds(value string, end int) bool {
 	if end >= len(value) {
 		return true
 	}
-	r, size := utf8.DecodeRuneInString(value[end:])
+	r, _ := utf8.DecodeRuneInString(value[end:])
 	if r == '.' {
-		next := end + size
-		if next >= len(value) {
+		rest := value[end:]
+		i := 0
+		for i < len(rest) && rest[i] == '.' {
+			i++
+		}
+		if i == len(rest) {
 			return true
 		}
-		r, _ = utf8.DecodeRuneInString(value[next:])
-		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.')
+		r, _ = utf8.DecodeRuneInString(rest[i:])
+		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_')
 	}
 	return r != '-' && r != '_' && r != '@' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
