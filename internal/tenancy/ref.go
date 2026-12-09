@@ -309,7 +309,7 @@ func sensitiveFieldKind(field string) (PIIKind, bool) {
 
 func valuePIIKinds(value string) []PIIKind {
 	var kinds []PIIKind
-	if emailRe.MatchString(value) {
+	if hasEmail(value) {
 		kinds = append(kinds, PIIEmail)
 	}
 	if containsValidIBAN(value) {
@@ -333,7 +333,7 @@ func hasPhoneOutsideIBAN(value string) bool {
 	value = maskUUIDs(strings.ToUpper(value))
 	// Mask emails before tokenization so an email local part is not scanned as
 	// a phone; email detection runs separately in valuePIIKinds.
-	value = emailRe.ReplaceAllString(value, "Z")
+	value = maskEmails(value)
 	value = colonSpaceRe.ReplaceAllString(value, "$1")
 	value = labelDotRe.ReplaceAllString(value, "${1}.")
 	if hasLabeledPhone(value) {
@@ -827,6 +827,57 @@ func maskUUIDs(value string) string {
 	return uuidSearchRe.ReplaceAllString(value, "Z")
 }
 
+// emailMatchEnds reports whether an email match ends at a mailbox boundary.
+// A dot continues the domain only when another label follows it.
+func emailMatchEnds(value string, end int) bool {
+	if end >= len(value) {
+		return true
+	}
+	r, size := utf8.DecodeRuneInString(value[end:])
+	if r == '.' {
+		next := end + size
+		if next >= len(value) {
+			return true
+		}
+		r, _ = utf8.DecodeRuneInString(value[next:])
+		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.')
+	}
+	return r != '-' && r != '_' && r != '@' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+}
+
+func hasEmail(value string) bool {
+	for _, loc := range emailRe.FindAllStringIndex(value, -1) {
+		if emailMatchEnds(value, loc[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskEmails(value string) string {
+	matches := emailRe.FindAllStringIndex(value, -1)
+	var masked strings.Builder
+	last := 0
+	found := false
+	for _, loc := range matches {
+		if !emailMatchEnds(value, loc[1]) {
+			continue
+		}
+		if !found {
+			masked.Grow(len(value))
+			found = true
+		}
+		masked.WriteString(value[last:loc[0]])
+		masked.WriteByte('Z')
+		last = loc[1]
+	}
+	if !found {
+		return value
+	}
+	masked.WriteString(value[last:])
+	return masked.String()
+}
+
 func maskValidIBANs(windows [][2]int, indexes []int, maskable, masked []bool) {
 	for _, window := range windows {
 		for k := window[0]; k < window[1]; k++ {
@@ -1176,7 +1227,7 @@ func validIBAN(candidate string) bool {
 
 func safeFieldName(field string) bool {
 	return safeFieldRe.MatchString(field) &&
-		!emailRe.MatchString(field) &&
+		!hasEmail(field) &&
 		!hasPhoneOutsideIBAN(field) &&
 		!containsValidIBAN(field) &&
 		!looksLikeNationalID(field)
