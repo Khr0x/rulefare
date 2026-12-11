@@ -1,0 +1,24 @@
+name: PR metadata
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-metadata-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Check branch name and pull request title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 -B scripts/check_pr_metadata.py "$GITHUB_HEAD_REF" "$PR_TITLE"
