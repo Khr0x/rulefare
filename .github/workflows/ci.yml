@@ -55,7 +55,7 @@ jobs:
         run: CGO_ENABLED=0 go test -count=1 -run '^TestNoFloatingPointInInternal$' .
       - run: go test -count=1 ./...
       - run: go test -count=1 -race ./...
-      - name: Test syscall trace analyzer
+      - name: Run Python tests
         run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Vulnerability scan
         run: |
@@ -124,7 +124,7 @@ jobs:
           path: bin/system/*.txt
           if-no-files-found: warn
 
-  # Keep one stable required check for branch protection.
+  # Aggregate the code checks under their stable required name.
   test:
     if: always()
     needs: [go-checks, fuzz, engine-io]
