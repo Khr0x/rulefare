@@ -8,7 +8,7 @@ The rules engine is available as a Go package and through the CLI. Given a set o
 
 ## Quick start
 
-Run these commands from the repository root with Go 1.27.4 or later.
+Run these commands from the repository root with Go 1.27.5 or later.
 
 ```sh
 mkdir -p bin
@@ -55,7 +55,7 @@ The engine, documentation, and CI workflow are versioned together. The technical
 
 ## Local verification
 
-Use Go 1.27.4 or later and install `govulncheck` to run the vulnerability scan.
+Use Go 1.27.5 or later and install `govulncheck` to run the vulnerability scan.
 
 ```sh
 go build ./...
