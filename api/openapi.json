@@ -273,12 +273,18 @@
       },
       "OrganizationUpdate": {
         "type": "object",
+        "description": "Supply name, currency or both. The server matches these field names and organization_id case-insensitively. Use the lowercase spellings in new requests.",
         "additionalProperties": false,
-        "anyOf": [{ "required": ["name"] }, { "required": ["currency"] }],
+        "not": { "propertyNames": { "pattern": "^[oO][rR][gG][aA][nN][iI][zZ][aA][tT][iI][oO][nN]_[iI][dD]$" } },
         "properties": {
           "name": { "type": "string", "minLength": 1, "description": "Must be nonempty after trimming whitespace." },
           "currency": { "type": "string", "description": "Supported ISO 4217 code. The server trims whitespace and converts the code to uppercase." },
           "organization_id": { "not": { "type": "null" }, "description": "Ignored for tenant selection. A non-null value is accepted alongside name or currency." }
+        },
+        "patternProperties": {
+          "^[nN][aA][mM][eE]$": { "$ref": "#/components/schemas/OrganizationUpdate/properties/name" },
+          "^[cC][uU][rR][rR][eE][nN][cC][yY]$": { "$ref": "#/components/schemas/OrganizationUpdate/properties/currency" },
+          "^[oO][rR][gG][aA][nN][iI][zZ][aA][tT][iI][oO][nN]_[iI][dD]$": { "$ref": "#/components/schemas/OrganizationUpdate/properties/organization_id" }
         }
       },
       "APIKeyMetadata": {
