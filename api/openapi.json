@@ -1,0 +1,416 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Rulefare Platform API",
+    "version": "1.0.0",
+    "description": "F2 exposes public health probes, organization profiles and API key management. Each response includes X-Request-ID. Supply a request ID of 1–128 ASCII letters, digits, periods, underscores or hyphens to correlate requests, or let the server generate one. GET routes also support HEAD with the same status and headers and an empty body. Router-generated 404 and 405 responses use text/plain."
+  },
+  "servers": [{ "url": "/" }],
+  "tags": [
+    { "name": "Health", "description": "Process liveness and readiness to serve traffic." },
+    { "name": "Organization", "description": "The profile associated with the caller's API key." },
+    { "name": "API keys", "description": "Credentials belonging to the authenticated organization." }
+  ],
+  "security": [{ "BearerAuth": [] }],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": ["Health"],
+        "operationId": "getLiveness",
+        "summary": "Check whether the process is alive",
+        "description": "Responds independently of PostgreSQL and migration state.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The process is alive.",
+            "headers": {
+              "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status"],
+                  "properties": { "status": { "type": "string", "const": "ok" } }
+                },
+                "example": { "status": "ok" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": ["Health"],
+        "operationId": "getReadiness",
+        "summary": "Check whether the service can accept traffic",
+        "description": "Checks PostgreSQL connectivity and migration state with a shared two-second timeout.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Both checks passed.",
+            "headers": {
+              "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status", "checks"],
+                  "properties": {
+                    "status": { "type": "string", "const": "ready" },
+                    "checks": {
+                      "$ref": "#/components/schemas/ReadinessChecks",
+                      "properties": { "database": { "const": "ok" }, "migrations": { "const": "ok" } }
+                    }
+                  }
+                },
+                "example": { "status": "ready", "checks": { "database": "ok", "migrations": "ok" } }
+              }
+            }
+          },
+          "503": {
+            "description": "At least one check failed. Each check reports its own result.",
+            "headers": {
+              "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status", "checks"],
+                  "properties": {
+                    "status": { "type": "string", "const": "not_ready" },
+                    "checks": {
+                      "$ref": "#/components/schemas/ReadinessChecks",
+                      "anyOf": [
+                        { "properties": { "database": { "const": "fail" } } },
+                        { "properties": { "migrations": { "const": "fail" } } }
+                      ]
+                    }
+                  }
+                },
+                "example": { "status": "not_ready", "checks": { "database": "ok", "migrations": "fail" } }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/organization": {
+      "get": {
+        "tags": ["Organization"],
+        "operationId": "getOrganization",
+        "summary": "Get the authenticated organization's profile",
+        "responses": {
+          "200": { "$ref": "#/components/responses/Organization" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      },
+      "patch": {
+        "tags": ["Organization"],
+        "operationId": "updateOrganization",
+        "summary": "Update the organization's name or currency",
+        "description": "Omitted fields keep their current values. Send one UTF-8 JSON object of at most 1 MiB. Unknown fields, duplicate keys (including case variants), NUL and unpaired surrogates are rejected.",
+        "requestBody": {
+          "required": true,
+          "description": "Send a single application/json Content-Type header. The only optional parameter is charset=utf-8.",
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/OrganizationUpdate" },
+              "example": { "currency": "mxn" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/Organization" },
+          "400": { "$ref": "#/components/responses/InvalidRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/api-keys": {
+      "get": {
+        "tags": ["API keys"],
+        "operationId": "listAPIKeys",
+        "summary": "List the organization's active and revoked keys",
+        "responses": {
+          "200": {
+            "description": "Public key metadata, ordered by creation time and ID. An empty list is returned as [].",
+            "headers": {
+              "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/APIKeyMetadata", "unevaluatedProperties": false }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      },
+      "post": {
+        "tags": ["API keys"],
+        "operationId": "createAPIKey",
+        "summary": "Create a key for the authenticated organization",
+        "description": "Send an empty request body. Save the full credential when it is returned. Subsequent listings expose only public metadata.",
+        "responses": {
+          "201": {
+            "description": "The new active key and its one-time bearer token.",
+            "headers": {
+              "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "Location": {
+                "description": "Relative path for revoking the new key, /v1/api-keys/{id}.",
+                "required": true,
+                "schema": { "type": "string", "format": "uri-reference" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIKeyMetadata",
+                  "type": "object",
+                  "required": ["api_key"],
+                  "properties": {
+                    "revoked_at": { "type": "null" },
+                    "api_key": { "type": "string", "pattern": "^rf_[a-z2-7]{8}_[a-z2-7]{52}$" }
+                  },
+                  "unevaluatedProperties": false
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/api-keys/{id}": {
+      "delete": {
+        "tags": ["API keys"],
+        "operationId": "revokeAPIKey",
+        "summary": "Revoke an organization API key",
+        "description": "Revocation is idempotent. Repeating the request with a still-active credential preserves the original revocation time. A malformed ID, a missing key and another organization's key receive the same 404.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "ID of the key to revoke.",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The key is revoked. The response body is empty.",
+            "headers": { "X-Request-ID": { "$ref": "#/components/headers/RequestID" } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "Rulefare API key",
+        "description": "Send exactly one Authorization header containing Bearer, one space and the full `rf_<prefix>_<secret>` token. Bootstrap the first key with rulefare apikeys create. The key determines the organization for every /v1 request. The server ignores organization_id in the query string."
+      }
+    },
+    "headers": {
+      "RequestID": {
+        "description": "Request identifier echoed or generated by the server. Problem responses include the same value in request_id.",
+        "required": true,
+        "schema": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$" }
+      },
+      "NoStore": {
+        "description": "Prevents caches from storing the response.",
+        "required": true,
+        "schema": { "type": "string", "const": "no-store" }
+      }
+    },
+    "schemas": {
+      "ReadinessChecks": {
+        "type": "object",
+        "required": ["database", "migrations"],
+        "properties": {
+          "database": { "type": "string", "enum": ["ok", "fail"] },
+          "migrations": { "type": "string", "enum": ["ok", "fail"] }
+        }
+      },
+      "Organization": {
+        "type": "object",
+        "required": ["id", "name", "currency", "created_at"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "name": { "type": "string" },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$", "description": "Uppercase ISO 4217 code." },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "OrganizationUpdate": {
+        "type": "object",
+        "description": "Supply name, currency or both. The server matches these field names and organization_id case-insensitively. Use the lowercase spellings in new requests.",
+        "additionalProperties": false,
+        "not": { "propertyNames": { "pattern": "^[oO][rR][gG][aA][nN][iI][zZ][aA][tT][iI][oO][nN]_[iI][dD]$" } },
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "description": "Must be nonempty after trimming whitespace." },
+          "currency": { "type": "string", "description": "Supported ISO 4217 code. The server trims whitespace and converts the code to uppercase." },
+          "organization_id": { "not": { "type": "null" }, "description": "Ignored for tenant selection. A non-null value is accepted alongside name or currency." }
+        },
+        "patternProperties": {
+          "^[nN][aA][mM][eE]$": { "$ref": "#/components/schemas/OrganizationUpdate/properties/name" },
+          "^[cC][uU][rR][rR][eE][nN][cC][yY]$": { "$ref": "#/components/schemas/OrganizationUpdate/properties/currency" },
+          "^[oO][rR][gG][aA][nN][iI][zZ][aA][tT][iI][oO][nN]_[iI][dD]$": { "$ref": "#/components/schemas/OrganizationUpdate/properties/organization_id" }
+        }
+      },
+      "APIKeyMetadata": {
+        "type": "object",
+        "required": ["id", "prefix", "created_at", "revoked_at"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "prefix": { "type": "string", "pattern": "^[a-z0-9]{8}$", "description": "Public key prefix." },
+          "created_at": { "type": "string", "format": "date-time" },
+          "revoked_at": { "type": ["string", "null"], "format": "date-time", "description": "Null while the key is active." }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "required": ["type", "title", "status", "code", "request_id"],
+        "properties": {
+          "type": { "type": "string", "const": "about:blank" },
+          "title": { "type": "string" },
+          "status": { "type": "integer", "description": "HTTP response status." },
+          "code": { "type": "string", "enum": ["INVALID_REQUEST", "UNAUTHORIZED", "NOT_FOUND", "PAYLOAD_TOO_LARGE", "UNSUPPORTED_MEDIA_TYPE", "INTERNAL_ERROR"] },
+          "request_id": { "type": "string", "description": "Matches the X-Request-ID response header." },
+          "detail": { "type": "string", "description": "Human-readable explanation when available." }
+        }
+      }
+    },
+    "responses": {
+      "Organization": {
+        "description": "The authenticated organization's current profile.",
+        "headers": {
+          "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+        },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Organization" } } }
+      },
+      "InvalidRequest": {
+        "description": "INVALID_REQUEST. The JSON body or organization fields failed validation. See detail for the reason.",
+        "headers": {
+          "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem",
+              "properties": { "status": { "const": 400 }, "code": { "const": "INVALID_REQUEST" } }
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "UNAUTHORIZED. Missing, malformed, unknown and revoked credentials receive the same challenge.",
+        "headers": {
+          "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+          "WWW-Authenticate": { "required": true, "schema": { "type": "string", "const": "Bearer" } }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem",
+              "properties": { "status": { "const": 401 }, "code": { "const": "UNAUTHORIZED" } }
+            },
+            "example": { "type": "about:blank", "title": "Unauthorized", "status": 401, "code": "UNAUTHORIZED", "request_id": "request-123" }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "NOT_FOUND. The resource could not be found within the authenticated organization.",
+        "headers": {
+          "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem",
+              "properties": { "status": { "const": 404 }, "code": { "const": "NOT_FOUND" } }
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "PAYLOAD_TOO_LARGE. The request body exceeds 1,048,576 bytes.",
+        "headers": {
+          "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem",
+              "properties": { "status": { "const": 413 }, "code": { "const": "PAYLOAD_TOO_LARGE" } }
+            }
+          }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "UNSUPPORTED_MEDIA_TYPE. Content-Type is missing, repeated or unsupported.",
+        "headers": {
+          "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem",
+              "properties": { "status": { "const": 415 }, "code": { "const": "UNSUPPORTED_MEDIA_TYPE" } }
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "INTERNAL_ERROR. The server could not complete the request.",
+        "headers": {
+          "X-Request-ID": { "$ref": "#/components/headers/RequestID" },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem",
+              "properties": { "status": { "const": 500 }, "code": { "const": "INTERNAL_ERROR" } }
+            }
+          }
+        }
+      }
+    }
+  }
+}

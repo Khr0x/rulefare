@@ -37,6 +37,11 @@ jobs:
       RULEFARE_TEST_DATABASE_URL: postgres://rulefare:rulefare@localhost:5432/rulefare?sslmode=disable
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Lint the OpenAPI contract
+        run: >-
+          docker run --rm -v "$PWD:/spec:ro"
+          redocly/cli:2.91.0@sha256:882b7369da1cb9e60b45f672eb3082e13dccf22a2c94e446adfcd91c231c7769
+          lint api/openapi.json --format=github-actions
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: go.mod
