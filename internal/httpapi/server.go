@@ -20,19 +20,32 @@ import (
 // from that credential. A nil store disables /v1 routes; serve always supplies
 // one.
 func NewHandler(logger *slog.Logger, store TenancyStore, checks ...Check) http.Handler {
-	mux := http.NewServeMux()
+	router := newRouter(http.NewServeMux(), http.NewServeMux(), store, checks)
+	return observe(logger, router)
+}
+
+// ServeMux does not expose its registered patterns. The OpenAPI test records
+// them while building the same router that serves requests.
+type routeMux interface {
+	http.Handler
+	Handle(string, http.Handler)
+	HandleFunc(string, func(http.ResponseWriter, *http.Request))
+}
+
+func newRouter(mux, v1 routeMux, store TenancyStore, checks []Check) http.Handler {
 	mux.HandleFunc("GET /healthz", healthz)
 	mux.HandleFunc("GET /readyz", readyz(checks))
-	handler := http.Handler(mux)
-	if store != nil {
-		// Register the bare prefix too: ServeMux would otherwise redirect
-		// /v1 to /v1/ before authentication.
-		routes := tenancyRoutes(store)
-		mux.Handle("/v1", routes)
-		mux.Handle("/v1/", routes)
-		handler = requireAPIKeyForV1(store, handler)
+	if store == nil {
+		return mux
 	}
-	return observe(logger, handler)
+
+	registerTenancyRoutes(v1, store)
+	routes := logIgnoredOrganizationID(v1)
+	// Register the bare prefix too: ServeMux would otherwise redirect
+	// /v1 to /v1/ before authentication.
+	mux.Handle("/v1", routes)
+	mux.Handle("/v1/", routes)
+	return requireAPIKeyForV1(store, mux)
 }
 
 // requireAPIKeyForV1 authenticates every path that normalizes to /v1 or
