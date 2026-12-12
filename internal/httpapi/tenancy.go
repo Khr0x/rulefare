@@ -63,15 +63,13 @@ type updateOrganizationRequest struct {
 	OrganizationID json.RawMessage `json:"organization_id"`
 }
 
-func tenancyRoutes(store TenancyStore) http.Handler {
+func registerTenancyRoutes(mux routeMux, store TenancyStore) {
 	h := &tenancyHandlers{store: store}
-	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/organization", h.getOrganization)
 	mux.HandleFunc("PATCH /v1/organization", h.updateOrganization)
 	mux.HandleFunc("GET /v1/api-keys", h.listAPIKeys)
 	mux.HandleFunc("POST /v1/api-keys", h.createAPIKey)
 	mux.HandleFunc("DELETE /v1/api-keys/{id}", h.revokeAPIKey)
-	return logIgnoredOrganizationID(mux)
 }
 
 // logIgnoredOrganizationID records an attempt to select the tenant through the
